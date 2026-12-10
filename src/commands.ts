@@ -5,8 +5,9 @@
  * 依赖方向：能力注入，不反向 import
  * ---------------------------------------------------------------------------
  * 指令要干的事（写配置、应用主题、打开设置文件）都住在 main.ts。为了不让
- * main.ts ←→ commands.ts 互相 import，这里不 import 任何东西：能力由
- * `buildCommands(host)` 注入。
+ * main.ts ←→ commands.ts 互相 import，这里不 import main.ts 的任何东西：能力由
+ * `buildCommands(host)` 注入。唯一的值级依赖是纯数据的 palettes.ts（内置配色），
+ * 它谁也不依赖，不会形成环。
  *
  * 好处是这张表能单独读、单独扩 —— 加一条指令不必碰 main.ts 的渲染逻辑。
  * 唯一的约定是 `CommandHost` 这个窄接口。
@@ -32,11 +33,19 @@
  * 见下面的 `filterCommands`。
  */
 
-/** 二级选项。`value` 既是显示名，也是要写进配置的值。 */
+import { PALETTES, type Palette } from "./palettes";
+
+/** 二级选项。`value` 是要写进配置的值；显示名与图标可另行覆盖。 */
 export type CommandOption = {
   value: string;
+  /** 列表显示名；缺省用 `value`。 */
+  label?: string;
   /** 一句话说明，占候选行的副标题位。 */
   hint: string;
+  /** 行首图标；缺省用指令的 emoji。 */
+  emoji?: string;
+  /** 选中后的动作；缺省走 `command.apply(value)`。 */
+  run?: () => void;
 };
 
 export type Command = {
@@ -48,9 +57,9 @@ export type Command = {
   emoji: string;
   /** 二级选项。有 = 回车进入选择；无 = 回车直接执行。 */
   options?: CommandOption[];
-  /** 仅 options 型：当前生效值，用于在列表里标「当前」。 */
-  current?: () => string;
-  /** 仅 options 型：选中某项后的动作。 */
+  /** 仅 options 型：某项是否当前生效（用于在列表里标「当前」）。 */
+  isCurrent?: (value: string) => boolean;
+  /** 仅 options 型：选中某项后的默认动作（选项自带 `run` 时不走这里）。 */
   apply?: (value: string) => void;
   /** 仅直接执行型：动作。 */
   run?: () => void;
@@ -60,8 +69,12 @@ export type Command = {
 export type CommandHost = {
   /** 当前主题偏好。取值与 settings.json 的 `theme` 一致。 */
   currentTheme: () => string;
+  /** 当前配色状态：预设 id / `default`（无自定义）/ `custom`（无法识别的自定义）。 */
+  currentPalette: () => string;
   /** 写盘 + 立即生效。 */
   setTheme: (theme: string) => void;
+  /** 写入整套配色（同时固定到对应深浅端）；null = 清除自定义配色。 */
+  setPalette: (palette: Palette | null) => void;
   /** 打开 settings.json（系统默认程序）。 */
   openSettings: () => void;
 };
@@ -82,15 +95,42 @@ const THEME_OPTIONS: CommandOption[] = [
  *
  * `/theme` 与 `/light` `/dark` `/auto` 是刻意并存的两条路径：前者用来"看一眼现在是什么
  * 再决定"，后者用来"我已经想好了，一步到位"。少任何一条都会让某一类场景多一步。
+ *
+ * `/theme` 的二级选项分三段：主题三档 → 5 套内置配色 → 「默认配色」（清除自定义）。
+ * 主题与配色是两个维度，所以 `isCurrent` 按选项类型分别判断 —— 选中一套深色预设时，
+ * 「固定深色」与那套预设会同时标「当前」，这是准确的，不是重复。
  */
 export function buildCommands(host: CommandHost): Command[] {
+  const paletteIds = new Set(PALETTES.map((p) => p.id));
+  const paletteOptions: CommandOption[] = PALETTES.map((p) => ({
+    value: p.id,
+    label: p.label,
+    hint: p.hint,
+    emoji: p.emoji,
+    run: () => host.setPalette(p),
+  }));
+
   return [
     {
       name: "theme",
-      hint: "切换主题",
+      hint: "切换主题与配色",
       emoji: "🌗",
-      options: THEME_OPTIONS,
-      current: host.currentTheme,
+      options: [
+        ...THEME_OPTIONS,
+        ...paletteOptions,
+        {
+          value: "default",
+          label: "默认配色",
+          hint: "主题默认值",
+          emoji: "🎨",
+          run: () => host.setPalette(null),
+        },
+      ],
+      isCurrent: (value) => {
+        if (paletteIds.has(value)) return host.currentPalette() === value;
+        if (value === "default") return host.currentPalette() === "default";
+        return host.currentTheme() === value;
+      },
       apply: host.setTheme,
     },
     { name: "light", hint: "切到浅色", emoji: "☀️", run: () => host.setTheme("light") },
@@ -119,10 +159,15 @@ export function filterCommands(commands: Command[], query: string): Command[] {
   return [...prefix, ...contains];
 }
 
-/** 二级选项的过滤。选项值都很短，前缀匹配足够，不做包含匹配（否则 `/theme a` 会把
- *  `dark` 也捞出来 —— 那是噪音，不是帮助）。 */
+/** 二级选项的过滤。`value` 与显示名都按前缀匹配：`/theme o` 命中 ocean，
+ *  `/theme 深` 命中「深海蓝」。不做包含匹配（否则 `/theme a` 会把 dark 也捞出来 ——
+ *  那是噪音，不是帮助）。 */
 export function filterOptions(options: CommandOption[], query: string): CommandOption[] {
   const q = query.trim().toLowerCase();
   if (!q) return options;
-  return options.filter((o) => o.value.toLowerCase().startsWith(q));
+  return options.filter(
+    (o) =>
+      o.value.toLowerCase().startsWith(q) ||
+      (o.label ?? "").toLowerCase().startsWith(q),
+  );
 }

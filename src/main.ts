@@ -25,6 +25,8 @@ import {
   type Command,
   type CommandOption,
 } from "./commands";
+// 内置配色预设（纯数据）。`/theme` 的二级选项与 settings.json 的 colors 共用这批值。
+import { PALETTES, type Palette } from "./palettes";
 
 // 检索匹配深模块：index 重建拼音索引、search 排序返回。分层/同音抑制全藏其内部。
 const matcher = new AppMatcher();
@@ -70,7 +72,7 @@ type Settings = {
   font?: string | null;
   resultRows?: number;
   theme?: ThemePref;
-  /// 自定义配色：基础色名 → 任意 CSS 颜色。见下方 THEME_COLOR_KEYS。
+  /// 自定义配色：令牌名 → 任意 CSS 颜色。见下方 THEME_COLOR_KEYS（17 项）。
   colors?: Record<string, string>;
 };
 
@@ -123,18 +125,34 @@ function parseThemePref(value?: string | null): ThemePref {
 }
 
 // ---------------------------------------------------------------------------
-// 自定义配色：colors 只能覆盖这几个"基础色"。选中行底、描边、悬停底、渐隐线这些
-// 派生色由 CSS 的相对颜色语法从基础色算出来（见 style.css 的 :root）—— 所以用户改
-// 一个 accent 就整族跟着走，不需要也不应该让他逐个填 rgba 变体。
+// 自定义配色：colors 覆盖的是整套配色令牌（见 style.css 的 :root），而不是少数
+// "基础色"。**全部 17 项互相独立** —— 改 accent 不会带动 accent-dim / accent-row /
+// border-raised，想要整套换色就逐项给。这里不再做任何推导：自动算出来的派生色在
+// 自定义配色里经常不适用（透明度、阴影色都该由用户自己决定）。
 // 未知的键只警告、不生效：静默忽略的话，用户拼错一次会以为"配置根本没起作用"。
 // ---------------------------------------------------------------------------
 const THEME_COLOR_KEYS = [
+  // 基础
   "bg",
   "bg-raised",
   "text",
   "text-head",
   "muted",
   "accent",
+  // 强调族
+  "accent-dim",
+  "accent-faint",
+  "accent-row",
+  "accent-zero",
+  "border-raised",
+  // 中性族
+  "hover",
+  "border",
+  "sub-on-accent",
+  // 阴影 / 辉光
+  "glow-color",
+  "shadow-1",
+  "shadow-2",
 ] as const;
 
 function applyColors(colors: Record<string, string>) {
@@ -197,6 +215,24 @@ function applyThemeInputs(pref: ThemePref, colors?: Record<string, string>) {
   applyTheme();
 }
 
+/// 当前配色状态，供 `/theme` 的「当前」标记使用：
+/// 预设 id / "default"（没有自定义配色）/ "custom"（有但不在预设里）。
+function currentPaletteId(): string {
+  if (Object.keys(themeConfig).length === 0) return "default";
+  for (const palette of PALETTES) {
+    if (sameColors(themeConfig, palette.colors)) return palette.id;
+  }
+  return "custom";
+}
+
+/// 两套配色映射是否逐键相等。预设写进 settings.json 的就是同一批字符串，
+/// 所以按值比较即可；键序无关。
+function sameColors(a: Record<string, string>, b: Record<string, string>): boolean {
+  const ak = Object.keys(a);
+  if (ak.length !== Object.keys(b).length) return false;
+  return ak.every((key) => a[key] === b[key]);
+}
+
 const win = getCurrentWebviewWindow();
 const input = document.getElementById("search") as HTMLInputElement;
 // 失焦即隐藏：窗口一失去焦点（点到别处）就收起，下次 Alt+Space 再唤起。
@@ -214,6 +250,7 @@ const ctxMenu = document.getElementById("ctxmenu") as HTMLDivElement;
 const hintRecent = document.getElementById("hint-recent") as HTMLElement;
 const hintCmd = document.getElementById("hint-cmd") as HTMLElement;
 const hintAdmin = document.getElementById("hint-admin") as HTMLElement;
+const hintEnter = document.getElementById("hint-enter") as HTMLElement;
 const enterLabel = document.getElementById("enter-label") as HTMLElement;
 const footer = document.getElementById("footer") as HTMLElement;
 const escLabel = document.getElementById("esc-label") as HTMLElement;
@@ -237,7 +274,9 @@ let browsing = false;
  *  所以引用下面才声明的 themePref 没有初始化顺序问题。 */
 const commands: Command[] = buildCommands({
   currentTheme: () => themePref,
+  currentPalette: currentPaletteId,
   setTheme: (theme) => void applyThemeChange(theme),
+  setPalette: (palette) => void applyPaletteChange(palette),
   openSettings: () => invoke("open_settings").catch((e) => console.error(e)),
 });
 /** 已进入二级的指令；null = 停在指令列表（或根本不在指令模式）。 */
@@ -309,6 +348,26 @@ async function applyThemeChange(theme: string) {
   }
 }
 
+/**
+ * 配色预设的唯一出口：一次写 `theme` + 整套 `colors`，然后自己 apply。
+ *
+ * 必须一次写：分两次会先落盘一次"新配色 + 旧主题"，原生 color-scheme 会闪一下。
+ * 写回理由与 applyThemeChange 相同（own_write 抑制 `settings-changed`）。
+ * `palette = null` 表示「默认配色」：清空 colors，主题偏好保持不变。
+ */
+async function applyPaletteChange(palette: Palette | null) {
+  try {
+    const cfg = await invoke<Settings>("set_palette", {
+      theme: palette?.theme ?? themePref,
+      colors: palette?.colors ?? {},
+    });
+    applyConfig(cfg);
+    if (activeCmd) render();
+  } catch (e) {
+    console.error(e);
+  }
+}
+
 // Cached icon data URI per launch path, or `null` once we've given up on a row.
 // `iconTries` caps the retry budget so a transient extraction failure (e.g. the
 // shell icon cache warming up on first render) isn't cached as a permanent miss.
@@ -367,6 +426,18 @@ function setActive(i: number) {
   Array.from(list.children).forEach((el, idx) => {
     el.classList.toggle("active", idx === i);
   });
+  syncEnterHint();
+}
+
+/**
+ * 「↵ 启动 / 确认 / 应用」这条提示只在真有选中行时成立。
+ *
+ * 指令一览（输入恰好一个 `/`）刻意不预选中任何行（见 renderSlashView），此时回车
+ * 什么都不会发生。提示若照常显示 "↵ 确认"，就是在承诺一个不存在的动作；按 ↓ 或
+ * 悬停把选中态建立起来之后，它再自然出现。
+ */
+function syncEnterHint() {
+  hintEnter.hidden = !(rowCount > 0 && selected >= 0 && selected < rowCount);
 }
 
 // ---------------------------------------------------------------------------
@@ -517,7 +588,14 @@ function render() {
     // 就是一条候选，所以下面的 rows 取 max(…, 1) 之后，CHROME 算式一个字都不用动。
     noHits = showList && filtered.length === 0;
     // browsing 时走到这里只可能是索引为空（frequent 是 ranked 切片，有条目就不会空）。
-    if (noHits) list.appendChild(noteRow(query ? "无匹配" : "暂无条目"));
+    // 说明文字顺带给出出路：无命中时提示拼音检索，索引为空时指向托盘添加入口。
+    if (noHits) {
+      list.appendChild(
+        noteRow(
+          query ? "无匹配 · 试试拼音首字母或缩短关键词" : "暂无条目 · 用托盘菜单添加便携应用",
+        ),
+      );
+    }
     rows = showList ? Math.max(filtered.length, 1) : 0;
 
     rowCount = filtered.length;
@@ -552,6 +630,8 @@ function render() {
   footer.classList.toggle("no-hits", noHits);
   // Esc 分三级：二级视图先返回指令列表，指令列表 / 常用列表再收起，其余直接隐藏窗口。
   escLabel.textContent = activeCmd ? "返回" : browsing || inSlash ? "收起" : "隐藏";
+  // 指令一览没有预选中行时，↵ 是不成立的 —— 提示跟着选中态走。
+  syncEnterHint();
 }
 
 /**
@@ -573,9 +653,18 @@ function renderSlashView(query: string): number {
     rowCount = optRows.length;
     activate = (i) => {
       const o = optRows[i];
-      if (o) cmd.apply?.(o.value);
+      if (!o) return;
+      // 选项自带动作（配色预设、清除配色）优先；主题三档仍走 command.apply。
+      if (o.run) o.run();
+      else cmd.apply?.(o.value);
     };
-    if (rowCount === 0) list.appendChild(noteRow("无匹配"));
+    if (rowCount === 0) {
+      list.appendChild(
+        noteRow(
+          `无匹配 · 可选 ${(cmd.options ?? []).map((o) => o.label ?? o.value).join(" / ")}`,
+        ),
+      );
+    }
     return Math.max(rowCount, 1);
   }
 
@@ -602,7 +691,7 @@ function renderSlashView(query: string): number {
       c.run?.();
     }
   };
-  if (rowCount === 0) list.appendChild(noteRow("无此指令"));
+  if (rowCount === 0) list.appendChild(noteRow("无此指令 · 退格查看全部指令"));
   return Math.max(rowCount, 1);
 }
 
@@ -682,11 +771,11 @@ function commandRow(c: Command, i: number): HTMLLIElement {
  * "选完生效"必须有这个反馈，否则用户不知道现在生效的是哪一项。
  */
 function optionRow(cmd: Command, o: CommandOption, i: number): HTMLLIElement {
-  const current = cmd.current?.() === o.value;
+  const current = cmd.isCurrent?.(o.value) ?? false;
   const li = rowShell(
     i,
-    emojiAvatar(cmd.emoji),
-    o.value,
+    emojiAvatar(o.emoji ?? cmd.emoji),
+    o.label ?? o.value,
     current ? `当前 · ${o.hint}` : o.hint,
     current ? ROW_CURRENT : ROW_SUB,
   );

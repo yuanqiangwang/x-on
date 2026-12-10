@@ -86,10 +86,13 @@ export const ROW_SUB = "sub text-meta text-muted truncate";
  * 用强调色把这一行从旁边的说明文字里拎出来 —— 这是"选完生效"唯一的反馈，
  * 用户得能一眼看出现在生效的是哪一项。文本形如 `当前 · 跟随 Windows`。
  *
+ * `current` 不是工具类，是 style.css 的钩子：选中行会把普通副标题提亮一档
+ * （压在 --accent-row 底上的 --muted 对比度不够），这条强调副标题要排除在外。
+ *
  * 两行预算不变（仍是 .name + .sub 的 17.5 + 16 = 33.5 ≤ 34px），所以窗口高度算式
  * 不受影响。text-accent 已被 index.html 的搜索框用到，这里只是换个组合。
  */
-export const ROW_CURRENT = "sub text-meta text-accent truncate";
+export const ROW_CURRENT = "sub current text-meta text-accent truncate";
 
 /**
  * 无命中提示（Step 3d）：查询一条都没匹配上时，在列表里占一行候选的位置。

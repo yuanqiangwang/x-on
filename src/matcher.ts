@@ -204,9 +204,22 @@ export class AppMatcher {
     // 字面命中置顶、拼音命中也保留并列，避免"wx"因某应用名含 "wx" 字面命中、
     // 而把微信（首字母 wx 命中）挤掉。
     const pool = CJK_RE.test(t) && literal.length ? literal : [...literal, ...pinyin];
-    // 排序键（ADR 0002）：tier → len → frecency。权重只在末级参与 —— 它只能在同层
-    // 同长的并列里破平，永远不会把精确命中或名称前缀挤下去。
-    pool.sort((x, y) => x.tier - y.tier || x.len - y.len || y.weight - x.weight);
+    // 排序键（ADR 0002）：family → len → frecency → 原 tier。
+    //
+    // family 只把 4/5 并成一层：词首缩写（Docker Desktop → dd）与拼音首字母
+    // （钉钉 → dd）是**同一概念在两种文字上的形态**，没有质量高下。原先拆成两层，
+    // 导致 frecency 永远轮不到比较 —— 输入 dd 恒定先出 Docker Desktop，哪怕钉钉
+    // 的使用频次高得多。合并后：先比 len（缩写覆盖比例），再让 frecency 裁决；
+    // 无权重数据时最后的 tier 兜底仍让 4 在 5 前，保持无数据期的确定性。
+    // tier 1–3 仍是权重不可跨越的红线（打全名 / 名称前缀必须第一）。
+    const family = (tier: number) => (tier === 5 ? 4 : tier);
+    pool.sort(
+      (x, y) =>
+        family(x.tier) - family(y.tier) ||
+        x.len - y.len ||
+        y.weight - x.weight ||
+        x.tier - y.tier,
+    );
     return pool.map((s) => s.app);
   }
 

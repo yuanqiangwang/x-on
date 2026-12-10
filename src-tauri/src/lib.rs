@@ -148,10 +148,10 @@ struct Config {
     /// 配置搬运工，顺带把 `settings.json` 的改动热推给窗口。
     #[serde(default = "Config::default_theme")]
     theme: String,
-    /// 自定义配色：基础色名 → 任意 CSS 颜色，覆盖当前主题的同名值。
-    /// 派生色（选中行底、描边、悬停底…）由 CSS 从基础色算出来，不用也不该在这里给。
-    /// 这里只搬运、不校验——合法键名与取值都在前端（`main.ts::applyColors`），
-    /// 后端插一脚只会多一处需要同步的名单。
+    /// 自定义配色：令牌名 → 任意 CSS 颜色，覆盖当前主题的同名值。
+    /// 全部 17 个配色令牌都可覆盖（清单见 DEFAULT_SETTINGS_TEMPLATE），彼此独立、
+    /// 不做任何推导。这里只搬运、不校验——合法键名与取值都在前端
+    /// （`main.ts::applyColors`），后端插一脚只会多一处需要同步的名单。
     #[serde(default)]
     colors: HashMap<String, String>,
 }
@@ -251,9 +251,13 @@ const DEFAULT_SETTINGS_TEMPLATE: &str = r#"{
   "resultRows": 6,
   // 主题：auto = 跟随 Windows 的浅色/深色；也可固定为 light 或 dark。改后立即生效
   "theme": "auto",
-  // 自定义配色：只填想改的基础色，留空/缺省 = 用当前主题的默认值。改后立即生效
-  // 可用键：bg / bg-raised / text / text-head / muted / accent
-  // 选中行底、描边、悬停底等派生色会自动跟着算出来，不必逐个给
+  // 自定义配色：令牌名 → 任意 CSS 颜色，留空/缺省 = 用当前主题的默认值。改后立即生效
+  // 也可在启动器里输入 /theme，从内置配色预设一键套用（会写满下面这些项）
+  // 全部 17 项互相独立：改一项不会带动其他项，要整套换色就逐项给
+  // 基础：bg / bg-raised / text / text-head / muted / accent
+  // 强调族：accent-dim / accent-faint / accent-row / accent-zero / border-raised
+  // 中性族：hover / border / sub-on-accent
+  // 阴影/辉光：glow-color / shadow-1 / shadow-2
   "colors": {}
 }"#;
 
@@ -263,44 +267,187 @@ fn write_default_settings_template(app: &AppHandle) -> Result<(), String> {
     persist_settings(app, DEFAULT_SETTINGS_TEMPLATE)
 }
 
+/// 跳过空白与注释，返回下一个有效字符的字节位置（JSON5）。
+fn skip_ws_comments(source: &str, mut i: usize) -> usize {
+    let bytes = source.as_bytes();
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        return i;
+    }
+}
+
+fn trim_trailing_ws(bytes: &[u8], start: usize, mut end: usize) -> usize {
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    end
+}
+
+/// 从 `start` 起扫完一个值，返回结束位置（不含尾逗号与尾随空白）。
+///
+/// 必须能跨行：用户会把 `colors` 写成多行对象，旧实现只替换第一行，会把文件写坏。
+/// 字符串里的括号、注释里的逗号都不能打断扫描。
+fn scan_value_end(source: &str, start: usize) -> usize {
+    let bytes = source.as_bytes();
+    let first = skip_ws_comments(source, start);
+    let compound = bytes
+        .get(first)
+        .is_some_and(|b| *b == b'{' || *b == b'[');
+    let mut i = first;
+    let mut depth = 0i32;
+    let mut in_string: Option<u8> = None;
+    let mut escaped = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(quote) = in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == quote {
+                in_string = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                in_string = Some(b);
+                i += 1;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                if compound {
+                    in_line_comment = true;
+                    i += 2;
+                } else {
+                    break;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                if compound {
+                    in_block_comment = true;
+                    i += 2;
+                } else {
+                    break;
+                }
+            }
+            b'{' | b'[' if compound => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' if compound => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            b',' | b'}' | b']' | b'\n' if !compound => break,
+            _ => i += 1,
+        }
+    }
+    trim_trailing_ws(bytes, first, i)
+}
+
+/// 把按「顶层键缩进 2 空格」格式化的多行值，平移到实际缩进。
+fn indent_value(value: &str, indent: &str) -> String {
+    if !value.contains('\n') {
+        return value.to_string();
+    }
+    let extra = indent.len().saturating_sub(2);
+    if extra == 0 {
+        return value.to_string();
+    }
+    let pad = " ".repeat(extra);
+    let mut out = String::with_capacity(value.len() + extra * value.lines().count());
+    for (i, line) in value.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+            out.push_str(&pad);
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 /// 逐行替换顶层字段的值，**其余文本一个字节都不动**（注释、缩进、字段顺序全保留）。
 ///
 /// 只认「忽略缩进后以 `"key"` 开头」的行，所以注释行永远不会被误伤 —— 模板里的注释恰好
 /// 也会提到字段名（如 `// 主题：auto = …`），不跳过 `//` 就可能改错行。
+/// 值的扫描跨行进行（见 `scan_value_end`）：`colors` 这类对象字段无论是单行还是多行，
+/// 都会整块替换，不会留下旧对象的尾巴。
 /// 找不到该字段（用户自己删过）时插到最后一个 `}` 之前；JSON5 允许尾随逗号，不必纠结。
 fn replace_top_level_field(source: &str, key: &str, value: &str) -> String {
     let needle = format!("\"{key}\"");
-    let mut out = String::with_capacity(source.len() + value.len());
-    let mut done = false;
-    for line in source.lines() {
-        if !done {
-            let trimmed = line.trim_start();
-            if !trimmed.starts_with("//") && trimmed.starts_with(&needle) {
-                if let Some(rest) = trimmed[needle.len()..].trim_start().strip_prefix(':') {
-                    let indent = &line[..line.len() - trimmed.len()];
-                    let comma = if rest.trim_end().ends_with(',') { "," } else { "" };
-                    out.push_str(indent);
-                    out.push_str(&needle);
-                    out.push_str(": ");
-                    out.push_str(value);
-                    out.push_str(comma);
-                    out.push('\n');
-                    done = true;
-                    continue;
-                }
-            }
+    let mut offset = 0usize;
+    for line in source.split_inclusive('\n') {
+        let line_start = offset;
+        offset += line.len();
+        let body = line.trim_end_matches(|c: char| c == '\n' || c == '\r');
+        let trimmed = body.trim_start();
+        if trimmed.starts_with("//") || !trimmed.starts_with(&needle) {
+            continue;
         }
-        out.push_str(line);
-        out.push('\n');
-    }
-    if done {
+        let rest_trimmed = trimmed[needle.len()..].trim_start();
+        if !rest_trimmed.starts_with(':') {
+            continue;
+        }
+        let indent = &body[..body.len() - trimmed.len()];
+        let colon_offset = body.len() - rest_trimmed.len();
+        let value_start = skip_ws_comments(source, line_start + colon_offset + 1);
+        let value_end = scan_value_end(source, value_start);
+        let value = indent_value(value, indent);
+        let mut out = String::with_capacity(source.len() + value.len());
+        out.push_str(&source[..value_start]);
+        out.push_str(&value);
+        out.push_str(&source[value_end..]);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
         return out;
     }
     // 字段不存在：插到最后一个 `}` 之前，保持它是一个合法（JSON5）对象。
-    let Some(pos) = out.rfind('}') else {
-        return out;
+    let Some(pos) = source.rfind('}') else {
+        return source.to_string();
     };
-    let mut head = out[..pos].trim_end().to_string();
+    let value = indent_value(value, "  ");
+    let mut head = source[..pos].trim_end().to_string();
     if !head.ends_with('{') && !head.ends_with(',') {
         head.push(',');
     }
@@ -308,9 +455,12 @@ fn replace_top_level_field(source: &str, key: &str, value: &str) -> String {
     head.push_str("  ");
     head.push_str(&needle);
     head.push_str(": ");
-    head.push_str(value);
+    head.push_str(&value);
     head.push('\n');
-    head.push_str(&out[pos..]);
+    head.push_str(&source[pos..]);
+    if !head.ends_with('\n') {
+        head.push('\n');
+    }
     head
 }
 
@@ -738,6 +888,63 @@ mod tests {
         let parsed: serde_json::Value = json5::from_str(&out).expect("插完仍应是合法 JSON5");
         assert_eq!(parsed["theme"], "dark");
         assert_eq!(parsed["resultRows"], 6);
+    }
+
+    /// 多行对象必须整块替换：只换第一行会把旧对象的尾巴留在文件里。
+    #[test]
+    fn replace_field_handles_multiline_object() {
+        let src = r##"{
+  "theme": "dark",
+  "colors": {
+    "bg": "#000000",
+    "accent": "#00ff00"
+  },
+  "resultRows": 6
+}"##;
+        let out = replace_top_level_field(src, "colors", "{\n    \"bg\": \"#111111\"\n  }");
+        let parsed: serde_json::Value = json5::from_str(&out).expect("替换后仍应是合法 JSON5");
+        assert_eq!(parsed["colors"]["bg"], "#111111");
+        assert!(parsed["colors"]["accent"].is_null(), "旧键应被整块移除：{out}");
+        assert!(out.contains("\"theme\": \"dark\","));
+        assert!(out.contains("\"resultRows\": 6"), "后续字段必须保留：{out}");
+    }
+
+    /// `set_palette` 的文本变换组合：先换 theme，再把多行 colors 整块换掉。
+    #[test]
+    fn palette_write_updates_theme_and_colors() {
+        let src = r##"{
+  // 配色
+  "theme": "auto",
+  "colors": {
+    "bg": "#000000",
+    "accent": "#00ff00"
+  },
+  "resultRows": 6
+}"##;
+        let mut colors = HashMap::new();
+        colors.insert("bg".to_string(), "#111111".to_string());
+        let text = replace_top_level_field(src, "theme", "\"dark\"");
+        let text = replace_top_level_field(&text, "colors", &format_colors(&colors));
+        let parsed: serde_json::Value = json5::from_str(&text).expect("两次替换后仍应合法");
+        assert_eq!(parsed["theme"], "dark");
+        assert_eq!(parsed["colors"]["bg"], "#111111");
+        assert!(parsed["colors"]["accent"].is_null());
+        assert_eq!(parsed["resultRows"], 6);
+        assert!(text.contains("// 配色"), "注释必须保留：{text}");
+    }
+
+    /// 配色序列化：多行、可解析、键序稳定。
+    #[test]
+    fn format_colors_roundtrips() {
+        let mut colors = HashMap::new();
+        colors.insert("bg".to_string(), "#000000".to_string());
+        colors.insert("accent".to_string(), "#ff0000".to_string());
+        let text = format_colors(&colors);
+        let parsed: serde_json::Value = json5::from_str(&text).expect("配色应是合法 JSON5");
+        assert_eq!(parsed["bg"], "#000000");
+        assert_eq!(parsed["accent"], "#ff0000");
+        // 再序列化一次，文本应完全一致（HashMap 的随机顺序已被排序抹平）。
+        assert_eq!(text, format_colors(&colors));
     }
 }
 
@@ -1345,6 +1552,60 @@ fn set_theme(app: AppHandle, theme: String) -> Result<Config, String> {
     patch_settings(&app, "theme", &format!("\"{value}\""))
 }
 
+/// 把配色映射序列化成 settings.json 里的多行对象（相对顶层键缩进 2 空格）。
+/// 按 key 排序保证同一套配置反复写入时文本稳定（HashMap 顺序是随机的）。
+/// 空映射写成 `{}`，与模板的初始值一致。
+fn format_colors(colors: &HashMap<String, String>) -> String {
+    let mut entries: Vec<_> = colors.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    if entries.is_empty() {
+        return "{}".to_string();
+    }
+    let mut out = String::from("{");
+    for (i, (key, value)) in entries.iter().enumerate() {
+        out.push('\n');
+        out.push_str("    ");
+        out.push_str(&serde_json::to_string(key).expect("字符串键必然可序列化"));
+        out.push_str(": ");
+        out.push_str(&serde_json::to_string(value).expect("字符串值必然可序列化"));
+        if i + 1 < entries.len() {
+            out.push(',');
+        }
+    }
+    out.push_str("\n  }");
+    out
+}
+
+/// `/theme` 配色预设的写回出口：一次写入 `theme` + 整套 `colors`。
+///
+/// 为什么一次写：分两次会先落盘"新配色 + 旧主题"，原生 color-scheme 会闪一下；
+/// 而且 `persist_settings` 的 own_write 记账也会被踩两次。返回最新 `Config` ——
+/// 前端必须拿它自己 apply（理由见 `patch_settings`：own_write 会抑制事件）。
+#[tauri::command]
+fn set_palette(
+    app: AppHandle,
+    theme: String,
+    colors: HashMap<String, String>,
+) -> Result<Config, String> {
+    let value = theme.trim().to_ascii_lowercase();
+    if !matches!(value.as_str(), "auto" | "light" | "dark") {
+        return Err(format!("未知主题：{theme}（可用：auto / light / dark）"));
+    }
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let file = dir.join("settings.json");
+    let original = std::fs::read_to_string(&file).unwrap_or_default();
+    let source = if original.trim().is_empty() {
+        DEFAULT_SETTINGS_TEMPLATE
+    } else {
+        original.as_str()
+    };
+    let text = replace_top_level_field(source, "theme", &format!("\"{value}\""));
+    let text = replace_top_level_field(&text, "colors", &format_colors(&colors));
+    persist_settings(&app, &text)?;
+    json5::from_str::<Config>(&text).map_err(|e| e.to_string())
+}
+
 /// `/config` 的出口。复用托盘「打开配置文件…」那一套：确保文件存在 → 系统默认程序打开。
 #[tauri::command]
 fn open_settings(app: AppHandle) {
@@ -1613,6 +1874,7 @@ pub fn run() {
             get_app_icons,
             get_config,
             set_theme,
+            set_palette,
             open_settings,
             set_window_background,
             get_usage
