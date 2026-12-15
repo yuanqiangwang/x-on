@@ -44,6 +44,11 @@ export type CommandOption = {
   hint: string;
   /** 行首图标；缺省用指令的 emoji。 */
   emoji?: string;
+  /**
+   * 这套选项对应的配色预设。有值时，二级列表里悬停 / ↑↓ 选中这一行会先把整套
+   * 配色**实时预览**到界面上（不写盘），回车才真正生效。
+   */
+  palette?: Palette;
   /** 选中后的动作；缺省走 `command.apply(value)`。 */
   run?: () => void;
 };
@@ -85,9 +90,11 @@ export type CommandHost = {
  * settings.json 的模板注释。加档要四处一起改。
  */
 const THEME_OPTIONS: CommandOption[] = [
-  { value: "auto", hint: "跟随 Windows" },
-  { value: "light", hint: "固定浅色" },
-  { value: "dark", hint: "固定深色" },
+  // 三档各自带图标：缺省会回落到指令的 🌗，三行同图就分不出谁是谁。
+  // 与一级的 `/auto` `/light` `/dark` 用同一组 emoji，两条路径看起来是同一件事。
+  { value: "auto", hint: "跟随 Windows", emoji: "🔄" },
+  { value: "light", hint: "固定浅色", emoji: "☀️" },
+  { value: "dark", hint: "固定深色", emoji: "🌙" },
 ];
 
 /**
@@ -107,6 +114,8 @@ export function buildCommands(host: CommandHost): Command[] {
     label: p.label,
     hint: p.hint,
     emoji: p.emoji,
+    // 带上预设本体，供 main.ts 在选中 / 悬停时实时预览整套配色。
+    palette: p,
     run: () => host.setPalette(p),
   }));
 

@@ -116,12 +116,47 @@ let themeConfig: Record<string, string> = {};
 /// 上一次生效的 colors 序列化结果。初值刻意不等于任何序列化结果，
 /// 保证 boot 时第一次调用 applyThemeInputs 一定会真的应用一次。
 let themeKey = "";
+/// `/theme` 二级列表的预览态：鼠标悬停 / ↑↓ 移到某一行时，先把"选中它会是什么样"
+/// **只画到界面上**（不写 settings.json），回车才真正落盘。null = 没有预览，
+/// 界面用的是已提交的 themePref + themeConfig。
+///
+/// 预览不是"第二份配置"：它只替换 applyTheme 的输入，不碰 themePref / themeConfig /
+/// themeKey —— 「当前」标记、指令写回、settings-changed 仍以已提交值为准。
+///
+/// 三种行三种效果，与它们真正的 run 一一对应：
+///   · 配色预设（palette）—— 整套 colors + 固定深浅端
+///   · 主题三档（theme）  —— 只换深浅端，已提交的 colors 不变
+///   · 「默认配色」       —— 清空 colors，深浅端保持已提交值
+type ThemePreview =
+  | { kind: "palette"; palette: Palette }
+  | { kind: "theme"; pref: ThemePref }
+  | { kind: "default" };
+let preview: ThemePreview | null = null;
+
+/// 预览态的稳定签名，用于判断选中行变化后是否真的需要重画。
+function previewSignature(p: ThemePreview | null): string {
+  switch (p?.kind) {
+    case "palette":
+      return `palette:${p.palette.id}`;
+    case "theme":
+      return `theme:${p.pref}`;
+    case "default":
+      return "default";
+    default:
+      return "";
+  }
+}
 
 /// 容错：拼错或大小写不符（"Light" / "system" / 空）一律回落到 auto，
 /// 而不是把窗口留在一个既不是浅色也不是深色的中间态。
 function parseThemePref(value?: string | null): ThemePref {
   const v = value?.trim().toLowerCase();
   return v === "light" || v === "dark" ? v : "auto";
+}
+
+/// `auto` 解析成实际生效的一端（系统深浅色）。
+function effectiveTheme(pref: ThemePref): Theme {
+  return pref === "auto" ? systemTheme : pref;
 }
 
 // ---------------------------------------------------------------------------
@@ -194,10 +229,27 @@ function resolveBgColor(): string {
 }
 
 function applyTheme() {
-  const theme: Theme = themePref === "auto" ? systemTheme : themePref;
+  // 预览只替换这一帧的输入，已提交的 themePref / themeConfig 不动。
+  let pref: ThemePref = themePref;
+  let colors = themeConfig;
+  if (preview?.kind === "palette") {
+    // 预设自带深浅端与整套 colors，同来同去；否则原生 color-scheme 会和界面打架。
+    pref = preview.palette.theme;
+    colors = preview.palette.colors;
+  } else if (preview?.kind === "theme") {
+    // 与真正选中该档一致：只换深浅端，已提交的 colors 保持不变；但如果已提交的是
+    // 旧端的整套预设配色，提交时会被一并清掉（见 shouldDropPresetColors），
+    // 预览必须如实反映这条规则，否则会预览出一个提交后不会发生的画面。
+    pref = preview.pref;
+    if (shouldDropPresetColors(pref)) colors = {};
+  } else if (preview?.kind === "default") {
+    // 与 set_palette(null) 一致：清空自定义配色，深浅端保持已提交值。
+    colors = {};
+  }
+  const theme = effectiveTheme(pref);
   document.documentElement.dataset.theme = theme;
   // 顺序要紧：先让主题决定基础值，再用用户行内覆盖压上去，最后才读 --bg。
-  applyColors(themeConfig);
+  applyColors(colors);
   // 窗口不透明（ADR 0001）：resize 时新露出的区域由窗口背景刷子先画一帧，不同步的话
   // 每次高度自适应都会闪一条底色不对的边。--bg 可能被用户改过，所以传算完的颜色本身。
   const bg = resolveBgColor();
@@ -206,9 +258,15 @@ function applyTheme() {
 
 /// 配置 → 主题的唯一入口。只有 theme / colors 真的变了才重算：set_window_background
 /// 会让 tao 重绘整个窗口，改字体、改行数时不该白跑一趟。
-function applyThemeInputs(pref: ThemePref, colors?: Record<string, string>) {
+/// `force` 用于"刚结束预览"的提交路径：预览可能让界面看起来已经像新配置，但
+/// themePref / themeKey 并没有变，早退会让界面停在预览色上（假生效）。
+function applyThemeInputs(
+  pref: ThemePref,
+  colors?: Record<string, string>,
+  force = false,
+) {
   const key = JSON.stringify(colors ?? {});
-  if (pref === themePref && key === themeKey) return;
+  if (!force && pref === themePref && key === themeKey) return;
   themePref = pref;
   themeConfig = colors ?? {};
   themeKey = key;
@@ -231,6 +289,22 @@ function sameColors(a: Record<string, string>, b: Record<string, string>): boole
   const ak = Object.keys(a);
   if (ak.length !== Object.keys(b).length) return false;
   return ak.every((key) => a[key] === b[key]);
+}
+
+/// 切到 `pref` 这一端时，已提交的配色是否要一并清掉。
+///
+/// 内置预设是"深浅端 + 整套 17 色"的**不可拆对**（见 palettes.ts 顶部：深色套必须
+/// 配 dark，否则原生 color-scheme 会和界面打架）。只换端、却把旧端的整套预设色留着，
+/// 会让 `/dark` 和「固定深色」看起来完全没生效 —— 亮色预设的 bg/text 会把深色端整个
+/// 盖住，主题偏好写进 settings.json 了，屏幕却还是亮的。
+///
+/// 只在 colors **恰好等于**某套预设、且该预设不是目标端时触发。用户手写的自定义配色
+/// 仍按 README 的约定跨两端生效 —— 那是用户显式写下的选择，这里不替他做推导。
+function shouldDropPresetColors(pref: ThemePref): boolean {
+  const target = effectiveTheme(pref);
+  return PALETTES.some(
+    (p) => p.theme !== target && sameColors(themeConfig, p.colors),
+  );
 }
 
 const win = getCurrentWebviewWindow();
@@ -314,10 +388,10 @@ const GAP = 8;
 let maxRows = 6; // 候选最大行数，来自 settings.json 的 resultRows，热更新
 
 /// 把一份后端配置应用到界面。两条路径共用：`settings-changed` 事件，以及指令写回
-/// （后者拿不到事件 —— 见 applyThemeChange）。
-function applyConfig(cfg: Settings) {
+/// （后者拿不到事件 —— 见 applyThemeChange）。`forceTheme` 见 applyThemeInputs。
+function applyConfig(cfg: Settings, forceTheme = false) {
   applyFont(cfg.font);
-  applyThemeInputs(parseThemePref(cfg.theme), cfg.colors);
+  applyThemeInputs(parseThemePref(cfg.theme), cfg.colors, forceTheme);
   if (typeof cfg.resultRows === "number" && cfg.resultRows > 0) {
     const next = Math.floor(cfg.resultRows);
     if (next !== maxRows) {
@@ -339,12 +413,24 @@ function applyConfig(cfg: Settings) {
  */
 async function applyThemeChange(theme: string) {
   try {
-    applyConfig(await invoke<Settings>("set_theme", { theme }));
+    // 跨端切换时，旧端的整套预设配色必须一起清掉（见 shouldDropPresetColors）。
+    // 否则 /dark 会写进去一个 "theme": "dark" + 亮色预设 colors 的组合：偏好变了，
+    // 界面却被自定义色压得纹丝不动。set_palette 支持一次写入 theme + colors。
+    const dropPreset = shouldDropPresetColors(parseThemePref(theme));
+    const cfg = dropPreset
+      ? await invoke<Settings>("set_palette", { theme, colors: {} })
+      : await invoke<Settings>("set_theme", { theme });
+    // 提交后预览并入正式配置（wasPreview 见 applyThemeInputs 的 force）。不先清空
+    // 的话，applyTheme 仍会拿预览值去画，落盘的新值就显示不出来。
+    const wasPreview = preview !== null;
+    preview = null;
+    applyConfig(cfg, wasPreview);
     // 二级列表要重绘，才能把「当前」标记挪到新值上（applyConfig 只在行数变化时自己
     // render）。直接执行型（`/light`）不在此列：那时 activeCmd 为空，列表该留在原地。
     if (activeCmd) render();
   } catch (e) {
     console.error(e);
+    restoreAfterPreview();
   }
 }
 
@@ -361,11 +447,23 @@ async function applyPaletteChange(palette: Palette | null) {
       theme: palette?.theme ?? themePref,
       colors: palette?.colors ?? {},
     });
-    applyConfig(cfg);
+    const wasPreview = preview !== null;
+    preview = null;
+    applyConfig(cfg, wasPreview);
     if (activeCmd) render();
   } catch (e) {
     console.error(e);
+    // 写盘失败就不能让预览色留在屏幕上 —— 那会看起来像"已经生效了"。
+    restoreAfterPreview();
   }
+}
+
+/// 撤销预览态并立刻按已提交配置重画。写盘失败时用；预览值从未进过 themePref /
+/// themeConfig，所以撤掉 preview 再 applyTheme 就是唯一的真相。
+function restoreAfterPreview() {
+  if (!preview) return;
+  preview = null;
+  applyTheme();
 }
 
 // Cached icon data URI per launch path, or `null` once we've given up on a row.
@@ -427,6 +525,48 @@ function setActive(i: number) {
     el.classList.toggle("active", idx === i);
   });
   syncEnterHint();
+  // ↑↓ 与鼠标悬停都走这里：选中行换效果时立刻预览，换回已提交状态时还原。
+  syncPreview();
+}
+
+/**
+ * 选中行 → 预览态。三类行各有各的"选中后会发生什么"，必须与它们真正的动作一一对应：
+ *   · 配色预设：整套 colors + 固定深浅端
+ *   · 主题三档：只换深浅端，已提交的 colors 保持不变
+ *   · 「默认配色」：清空 colors，深浅端保持已提交值
+ *
+ * 这一行**已经是**当前生效状态时返回 null：回车提交后选中行不会挪走，若继续挂着
+ * 预览态，之后 settings.json 的外部修改会被预览值遮住。
+ */
+function previewForOption(o: CommandOption | undefined): ThemePreview | null {
+  if (!o) return null;
+  if (o.palette) {
+    return themePref === o.palette.theme && currentPaletteId() === o.palette.id
+      ? null
+      : { kind: "palette", palette: o.palette };
+  }
+  if (o.value === "auto" || o.value === "light" || o.value === "dark") {
+    // 与当前主题相同、且不会触发旧端预设清理时，选中它不改变任何东西。
+    if (themePref === o.value && !shouldDropPresetColors(o.value)) return null;
+    return { kind: "theme", pref: o.value };
+  }
+  if (o.value === "default") {
+    return currentPaletteId() === "default" ? null : { kind: "default" };
+  }
+  return null;
+}
+
+/**
+ * 把 `/theme` 二级列表里选中行的效果实时画到界面上（不写盘）。
+ *
+ * 两条触发路径：setActive（↑↓ / 悬停）与 render（打字筛选、刚进二级、提交后重绘）。
+ * `optRows` 在非二级视图里可能残留上一轮的值，所以用 activeCmd 兜住。
+ */
+function syncPreview() {
+  const next = previewForOption(activeCmd ? optRows[selected] : undefined);
+  if (previewSignature(next) === previewSignature(preview)) return;
+  preview = next;
+  applyTheme();
 }
 
 /**
@@ -632,6 +772,8 @@ function render() {
   escLabel.textContent = activeCmd ? "返回" : browsing || inSlash ? "收起" : "隐藏";
   // 指令一览没有预选中行时，↵ 是不成立的 —— 提示跟着选中态走。
   syncEnterHint();
+  // 视图 / 选中行可能在这一轮里换了（打字筛选、进二级、Esc 返回），预览跟着归位。
+  syncPreview();
 }
 
 /**
