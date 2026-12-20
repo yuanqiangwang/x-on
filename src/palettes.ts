@@ -1,9 +1,9 @@
 /**
  * 内置配色预设。
  *
- * 每一项都是一套**完整的 17 个配色令牌**（与 main.ts 的 THEME_COLOR_KEYS 一致），
- * 选中后由后端一次性写进 settings.json 的 `colors` —— 不做任何推导。
- * 这样用户既能一键换一套，也能在落盘后继续逐项微调。
+ * 每一项都是一套**完整的 17 个配色令牌**（类型上按 theme.ts 的 `ThemeColorKey`
+ * 约束，漏一项编译期报错），选中后由后端一次性写进 settings.json 的 `colors` ——
+ * 不做任何推导。这样用户既能一键换一套，也能在落盘后继续逐项微调。
  *
  * ⚠️ `theme` 必须与配色同色系：`color-scheme`（原生滚动条 / 选区 / 光标）由主题
  * 决定，不在这 17 项里。深色套配 dark、浅色套配 light，否则原生控件会和界面打架。
@@ -11,6 +11,9 @@
  * id 只用小写 slug，不要占用 `default`（清除自定义配色）与 `custom`（无法识别的
  * 自定义配色）这两个保留值。
  */
+
+// 仅类型依赖（运行时擦除）：theme.ts 反向 import 本文件的 PALETTES，不构成运行时环。
+import type { ThemeColorKey } from "./theme.ts";
 
 export type Palette = {
   /** 写进配置、用于筛选的 slug。 */
@@ -24,7 +27,7 @@ export type Palette = {
   /** 选中后同时固定到这一端。 */
   theme: "dark" | "light";
   /** 17 个令牌的完整取值。 */
-  colors: Record<string, string>;
+  colors: Record<ThemeColorKey, string>;
 };
 
 export const PALETTES: Palette[] = [

@@ -4,10 +4,10 @@
  * ---------------------------------------------------------------------------
  * 依赖方向：能力注入，不反向 import
  * ---------------------------------------------------------------------------
- * 指令要干的事（写配置、应用主题、打开设置文件）都住在 main.ts。为了不让
+ * 指令要干的事（写配置、应用主题、打开设置文件）都住在 main.ts / theme.ts。为了不让
  * main.ts ←→ commands.ts 互相 import，这里不 import main.ts 的任何东西：能力由
- * `buildCommands(host)` 注入。唯一的值级依赖是纯数据的 palettes.ts（内置配色），
- * 它谁也不依赖，不会形成环。
+ * `buildCommands(host)` 注入。唯一的值级依赖是数据与纯规则模块 palettes.ts /
+ * theme.ts，它们不依赖本文件，不会形成环。
  *
  * 好处是这张表能单独读、单独扩 —— 加一条指令不必碰 main.ts 的渲染逻辑。
  * 唯一的约定是 `CommandHost` 这个窄接口。
@@ -33,7 +33,8 @@
  * 见下面的 `filterCommands`。
  */
 
-import { PALETTES, type Palette } from "./palettes";
+import { PALETTES, type Palette } from "./palettes.ts";
+import { parseThemePref, THEME_PREFS, type ThemePref } from "./theme.ts";
 
 /** 二级选项。`value` 是要写进配置的值；显示名与图标可另行覆盖。 */
 export type CommandOption = {
@@ -73,11 +74,11 @@ export type Command = {
 /** 指令需要的外部能力，由 main.ts 注入（避免双向 import）。 */
 export type CommandHost = {
   /** 当前主题偏好。取值与 settings.json 的 `theme` 一致。 */
-  currentTheme: () => string;
+  currentTheme: () => ThemePref;
   /** 当前配色状态：预设 id / `default`（无自定义）/ `custom`（无法识别的自定义）。 */
   currentPalette: () => string;
   /** 写盘 + 立即生效。 */
-  setTheme: (theme: string) => void;
+  setTheme: (theme: ThemePref) => void;
   /** 写入整套配色（同时固定到对应深浅端）；null = 清除自定义配色。 */
   setPalette: (palette: Palette | null) => void;
   /** 打开 settings.json（系统默认程序）。 */
@@ -85,17 +86,22 @@ export type CommandHost = {
 };
 
 /**
- * 主题三档。
- * ⚠️ 这三个值在四处必须一致：这里、main.ts 的 `ThemePref`、后端 `set_theme` 的白名单、
- * settings.json 的模板注释。加档要四处一起改。
+ * 主题三档的显示元数据。值清单本身由 theme.ts 的 `THEME_PREFS` 单一导出。
+ * ⚠️ Rust 侧 `set_theme` 白名单与 settings.json 模板注释仍需人工同步。
  */
-const THEME_OPTIONS: CommandOption[] = [
-  // 三档各自带图标：缺省会回落到指令的 🌗，三行同图就分不出谁是谁。
-  // 与一级的 `/auto` `/light` `/dark` 用同一组 emoji，两条路径看起来是同一件事。
-  { value: "auto", hint: "跟随 Windows", emoji: "🔄" },
-  { value: "light", hint: "固定浅色", emoji: "☀️" },
-  { value: "dark", hint: "固定深色", emoji: "🌙" },
-];
+const THEME_META: Record<ThemePref, { hint: string; emoji: string }> = {
+  auto: { hint: "跟随 Windows", emoji: "🔄" },
+  light: { hint: "固定浅色", emoji: "☀️" },
+  dark: { hint: "固定深色", emoji: "🌙" },
+};
+
+// 三档各自带图标：缺省会回落到指令的 🌗，三行同图就分不出谁是谁。
+// 与一级的 `/auto` `/light` `/dark` 用同一组 emoji，两条路径看起来是同一件事。
+const THEME_OPTIONS: CommandOption[] = THEME_PREFS.map((pref) => ({
+  value: pref,
+  hint: THEME_META[pref].hint,
+  emoji: THEME_META[pref].emoji,
+}));
 
 /**
  * 构建指令表。
@@ -140,7 +146,7 @@ export function buildCommands(host: CommandHost): Command[] {
         if (value === "default") return host.currentPalette() === "default";
         return host.currentTheme() === value;
       },
-      apply: host.setTheme,
+      apply: (value) => host.setTheme(parseThemePref(value)),
     },
     { name: "light", hint: "切到浅色", emoji: "☀️", run: () => host.setTheme("light") },
     { name: "dark", hint: "切到深色", emoji: "🌙", run: () => host.setTheme("dark") },

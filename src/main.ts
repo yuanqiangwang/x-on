@@ -25,8 +25,16 @@ import {
   type Command,
   type CommandOption,
 } from "./commands";
-// 内置配色预设（纯数据）。`/theme` 的二级选项与 settings.json 的 colors 共用这批值。
-import { PALETTES, type Palette } from "./palettes";
+// 主题深模块：状态、预览与提交规则全在 theme.ts；这里只注入生产 adapter。
+import {
+  createTheme,
+  THEME_COLOR_KEYS,
+  type Theme,
+  type ThemeAppearanceAdapter,
+  type ThemeChoice,
+  type ThemePref,
+  type ThemeSettings,
+} from "./theme.ts";
 
 // 检索匹配深模块：index 重建拼音索引、search 排序返回。分层/同音抑制全藏其内部。
 const matcher = new AppMatcher();
@@ -72,13 +80,9 @@ type Settings = {
   font?: string | null;
   resultRows?: number;
   theme?: ThemePref;
-  /// 自定义配色：令牌名 → 任意 CSS 颜色。见下方 THEME_COLOR_KEYS（17 项）。
+  /// 自定义配色：令牌名 → 任意 CSS 颜色。见 theme.ts 的 THEME_COLOR_KEYS（17 项）。
   colors?: Record<string, string>;
 };
-
-type Theme = "light" | "dark";
-/// "auto" = 跟随 Windows 的应用模式（浅色/深色）；另两个值把主题钉死。
-type ThemePref = "auto" | Theme;
 
 // UI font chain: the user-supplied font name from settings.json is prepended
 // (VS Code editor.fontFamily style); empty falls back to the system-font default
@@ -99,6 +103,8 @@ function applyFont(font?: string | null) {
 
 // ---------------------------------------------------------------------------
 // 主题：settings.json 的 `theme` = auto（默认，跟随 Windows）/ light / dark。
+// 状态、预览与提交规则全在 theme.ts；这里只放两个生产 adapter（写盘 / 呈现）以及
+// 把外部事件转发过去。
 //
 // 系统深浅色以 Tauri 的信号为准（Windows 上 tao 监听 AppsUseLightTheme 注册表，
 // 切换时推 tauri://theme-changed），而不是 CSS 的 prefers-color-scheme —— WebView2
@@ -110,86 +116,12 @@ function applyFont(font?: string | null) {
 // ---------------------------------------------------------------------------
 const prefersLight = window.matchMedia("(prefers-color-scheme: light)");
 let systemTheme: Theme = prefersLight.matches ? "light" : "dark";
-let themePref: ThemePref = "auto";
-/// 用户自定义配色（settings.json 的 colors）。空对象 = 全用主题默认值。
-let themeConfig: Record<string, string> = {};
-/// 上一次生效的 colors 序列化结果。初值刻意不等于任何序列化结果，
-/// 保证 boot 时第一次调用 applyThemeInputs 一定会真的应用一次。
-let themeKey = "";
-/// `/theme` 二级列表的预览态：鼠标悬停 / ↑↓ 移到某一行时，先把"选中它会是什么样"
-/// **只画到界面上**（不写 settings.json），回车才真正落盘。null = 没有预览，
-/// 界面用的是已提交的 themePref + themeConfig。
-///
-/// 预览不是"第二份配置"：它只替换 applyTheme 的输入，不碰 themePref / themeConfig /
-/// themeKey —— 「当前」标记、指令写回、settings-changed 仍以已提交值为准。
-///
-/// 三种行三种效果，与它们真正的 run 一一对应：
-///   · 配色预设（palette）—— 整套 colors + 固定深浅端
-///   · 主题三档（theme）  —— 只换深浅端，已提交的 colors 不变
-///   · 「默认配色」       —— 清空 colors，深浅端保持已提交值
-type ThemePreview =
-  | { kind: "palette"; palette: Palette }
-  | { kind: "theme"; pref: ThemePref }
-  | { kind: "default" };
-let preview: ThemePreview | null = null;
 
-/// 预览态的稳定签名，用于判断选中行变化后是否真的需要重画。
-function previewSignature(p: ThemePreview | null): string {
-  switch (p?.kind) {
-    case "palette":
-      return `palette:${p.palette.id}`;
-    case "theme":
-      return `theme:${p.pref}`;
-    case "default":
-      return "default";
-    default:
-      return "";
-  }
-}
-
-/// 容错：拼错或大小写不符（"Light" / "system" / 空）一律回落到 auto，
-/// 而不是把窗口留在一个既不是浅色也不是深色的中间态。
-function parseThemePref(value?: string | null): ThemePref {
-  const v = value?.trim().toLowerCase();
-  return v === "light" || v === "dark" ? v : "auto";
-}
-
-/// `auto` 解析成实际生效的一端（系统深浅色）。
-function effectiveTheme(pref: ThemePref): Theme {
-  return pref === "auto" ? systemTheme : pref;
-}
-
-// ---------------------------------------------------------------------------
-// 自定义配色：colors 覆盖的是整套配色令牌（见 style.css 的 :root），而不是少数
-// "基础色"。**全部 17 项互相独立** —— 改 accent 不会带动 accent-dim / accent-row /
-// border-raised，想要整套换色就逐项给。这里不再做任何推导：自动算出来的派生色在
-// 自定义配色里经常不适用（透明度、阴影色都该由用户自己决定）。
-// 未知的键只警告、不生效：静默忽略的话，用户拼错一次会以为"配置根本没起作用"。
-// ---------------------------------------------------------------------------
-const THEME_COLOR_KEYS = [
-  // 基础
-  "bg",
-  "bg-raised",
-  "text",
-  "text-head",
-  "muted",
-  "accent",
-  // 强调族
-  "accent-dim",
-  "accent-faint",
-  "accent-row",
-  "accent-zero",
-  "border-raised",
-  // 中性族
-  "hover",
-  "border",
-  "sub-on-accent",
-  // 阴影 / 辉光
-  "glow-color",
-  "shadow-1",
-  "shadow-2",
-] as const;
-
+/**
+ * 自定义配色：colors 覆盖 theme.ts 的 17 个配色令牌，**全部互相独立** —— 改 accent
+ * 不会带动 accent-dim / accent-row / border-raised，不做任何推导。
+ * 未知的键只警告、不生效：静默忽略的话，用户拼错一次会以为"配置根本没起作用"。
+ */
 function applyColors(colors: Record<string, string>) {
   const docStyle = document.documentElement.style;
   // 先清空：settings 里删掉的项必须真的回到主题默认值。
@@ -228,84 +160,34 @@ function resolveBgColor(): string {
   return `#${hex}`;
 }
 
-function applyTheme() {
-  // 预览只替换这一帧的输入，已提交的 themePref / themeConfig 不动。
-  let pref: ThemePref = themePref;
-  let colors = themeConfig;
-  if (preview?.kind === "palette") {
-    // 预设自带深浅端与整套 colors，同来同去；否则原生 color-scheme 会和界面打架。
-    pref = preview.palette.theme;
-    colors = preview.palette.colors;
-  } else if (preview?.kind === "theme") {
-    // 与真正选中该档一致：只换深浅端，已提交的 colors 保持不变；但如果已提交的是
-    // 旧端的整套预设配色，提交时会被一并清掉（见 shouldDropPresetColors），
-    // 预览必须如实反映这条规则，否则会预览出一个提交后不会发生的画面。
-    pref = preview.pref;
-    if (shouldDropPresetColors(pref)) colors = {};
-  } else if (preview?.kind === "default") {
-    // 与 set_palette(null) 一致：清空自定义配色，深浅端保持已提交值。
-    colors = {};
-  }
-  const theme = effectiveTheme(pref);
-  document.documentElement.dataset.theme = theme;
-  // 顺序要紧：先让主题决定基础值，再用用户行内覆盖压上去，最后才读 --bg。
-  applyColors(colors);
-  // 窗口不透明（ADR 0001）：resize 时新露出的区域由窗口背景刷子先画一帧，不同步的话
-  // 每次高度自适应都会闪一条底色不对的边。--bg 可能被用户改过，所以传算完的颜色本身。
-  const bg = resolveBgColor();
-  if (bg) invoke("set_window_background", { color: bg }).catch(() => {});
+/** 呈现 adapter：把主题模块算完的外观真正落到 DOM 与原生窗口。 */
+const appearance: ThemeAppearanceAdapter = {
+  show({ theme, colors }) {
+    document.documentElement.dataset.theme = theme;
+    // 顺序要紧：先让主题决定基础值，再用用户行内覆盖压上去，最后才读 --bg。
+    applyColors(colors);
+    // 窗口不透明（ADR 0001）：resize 时新露出的区域由窗口背景刷子先画一帧，不同步的话
+    // 每次高度自适应都会闪一条底色不对的边。--bg 可能被用户改过，所以传算完的颜色本身。
+    const bg = resolveBgColor();
+    if (bg) invoke("set_window_background", { color: bg }).catch(() => {});
+  },
+};
+
+/** 写盘 adapter：包装后端两个命令，只把配置里的主题字段交回模块。 */
+function toThemeSettings(cfg: Settings): ThemeSettings {
+  return { theme: cfg.theme, colors: cfg.colors };
 }
 
-/// 配置 → 主题的唯一入口。只有 theme / colors 真的变了才重算：set_window_background
-/// 会让 tao 重绘整个窗口，改字体、改行数时不该白跑一趟。
-/// `force` 用于"刚结束预览"的提交路径：预览可能让界面看起来已经像新配置，但
-/// themePref / themeKey 并没有变，早退会让界面停在预览色上（假生效）。
-function applyThemeInputs(
-  pref: ThemePref,
-  colors?: Record<string, string>,
-  force = false,
-) {
-  const key = JSON.stringify(colors ?? {});
-  if (!force && pref === themePref && key === themeKey) return;
-  themePref = pref;
-  themeConfig = colors ?? {};
-  themeKey = key;
-  applyTheme();
-}
-
-/// 当前配色状态，供 `/theme` 的「当前」标记使用：
-/// 预设 id / "default"（没有自定义配色）/ "custom"（有但不在预设里）。
-function currentPaletteId(): string {
-  if (Object.keys(themeConfig).length === 0) return "default";
-  for (const palette of PALETTES) {
-    if (sameColors(themeConfig, palette.colors)) return palette.id;
-  }
-  return "custom";
-}
-
-/// 两套配色映射是否逐键相等。预设写进 settings.json 的就是同一批字符串，
-/// 所以按值比较即可；键序无关。
-function sameColors(a: Record<string, string>, b: Record<string, string>): boolean {
-  const ak = Object.keys(a);
-  if (ak.length !== Object.keys(b).length) return false;
-  return ak.every((key) => a[key] === b[key]);
-}
-
-/// 切到 `pref` 这一端时，已提交的配色是否要一并清掉。
-///
-/// 内置预设是"深浅端 + 整套 17 色"的**不可拆对**（见 palettes.ts 顶部：深色套必须
-/// 配 dark，否则原生 color-scheme 会和界面打架）。只换端、却把旧端的整套预设色留着，
-/// 会让 `/dark` 和「固定深色」看起来完全没生效 —— 亮色预设的 bg/text 会把深色端整个
-/// 盖住，主题偏好写进 settings.json 了，屏幕却还是亮的。
-///
-/// 只在 colors **恰好等于**某套预设、且该预设不是目标端时触发。用户手写的自定义配色
-/// 仍按 README 的约定跨两端生效 —— 那是用户显式写下的选择，这里不替他做推导。
-function shouldDropPresetColors(pref: ThemePref): boolean {
-  const target = effectiveTheme(pref);
-  return PALETTES.some(
-    (p) => p.theme !== target && sameColors(themeConfig, p.colors),
-  );
-}
+const theme = createTheme({
+  systemTheme,
+  appearance,
+  persist: {
+    setTheme: async (pref) =>
+      toThemeSettings(await invoke<Settings>("set_theme", { theme: pref })),
+    setPalette: async (pref, colors) =>
+      toThemeSettings(await invoke<Settings>("set_palette", { theme: pref, colors })),
+  },
+});
 
 const win = getCurrentWebviewWindow();
 const input = document.getElementById("search") as HTMLInputElement;
@@ -344,13 +226,26 @@ let browsing = false;
 // 但两者共用同一个输入框与同一套键盘导航 —— 见下面的 rowCount / activate。
 // 视图共三种：应用候选 / 指令列表 / 某条指令的二级选项。
 // ---------------------------------------------------------------------------
-/** 指令表。能力在这里注入（commands.ts 不反向 import 本文件）。闭包是延迟求值，
- *  所以引用下面才声明的 themePref 没有初始化顺序问题。 */
+/**
+ * 指令表。能力在这里注入（commands.ts 不反向 import 本文件），主题动作委托给
+ * theme 模块。提交后若停在二级列表，重绘一次把「当前」标记挪到新值上；写盘失败
+ * 只记日志 —— 指令是"随手试一下"的场景，弹错误反而打断。
+ */
+function commitThemeChoice(choice: ThemeChoice) {
+  void theme
+    .commit(choice)
+    .then(() => {
+      if (activeCmd) render();
+    })
+    .catch((e) => console.error(e));
+}
+
 const commands: Command[] = buildCommands({
-  currentTheme: () => themePref,
-  currentPalette: currentPaletteId,
-  setTheme: (theme) => void applyThemeChange(theme),
-  setPalette: (palette) => void applyPaletteChange(palette),
+  currentTheme: () => theme.currentTheme(),
+  currentPalette: () => theme.currentPalette(),
+  setTheme: (pref) => commitThemeChoice({ kind: "theme", pref }),
+  setPalette: (palette) =>
+    commitThemeChoice(palette ? { kind: "palette", palette } : { kind: "default" }),
   openSettings: () => invoke("open_settings").catch((e) => console.error(e)),
 });
 /** 已进入二级的指令；null = 停在指令列表（或根本不在指令模式）。 */
@@ -387,11 +282,11 @@ const CHROME = 94;
 const GAP = 8;
 let maxRows = 6; // 候选最大行数，来自 settings.json 的 resultRows，热更新
 
-/// 把一份后端配置应用到界面。两条路径共用：`settings-changed` 事件，以及指令写回
-/// （后者拿不到事件 —— 见 applyThemeChange）。`forceTheme` 见 applyThemeInputs。
-function applyConfig(cfg: Settings, forceTheme = false) {
+/// 把一份后端配置应用到界面（`settings-changed` 事件）。指令写回走 theme.commit，
+/// 后端 own_write 会抑制事件，由模块自己应用返回的配置。
+function applyConfig(cfg: Settings) {
   applyFont(cfg.font);
-  applyThemeInputs(parseThemePref(cfg.theme), cfg.colors, forceTheme);
+  theme.applySettings(cfg.theme, cfg.colors);
   if (typeof cfg.resultRows === "number" && cfg.resultRows > 0) {
     const next = Math.floor(cfg.resultRows);
     if (next !== maxRows) {
@@ -399,71 +294,6 @@ function applyConfig(cfg: Settings, forceTheme = false) {
       render(); // 行数变化，重新 fit 窗口
     }
   }
-}
-
-/**
- * 指令（`/light` `/dark` `/auto`，以及 `/theme` 的二级选项）唯一的主题出口：
- * 写盘 + 立即生效。
- *
- * ⚠️ 必须用 command 的返回值自己 apply，**不能**等 `settings-changed`：后端
- * `patch_settings` 会把这次写入记成 own_write，watcher 因此跳过通知 —— 那是防
- * "写→读→写"回环的设计，代价就是"自己改的东西自己负责应用"。等事件等于界面不动。
- *
- * 失败只记日志：指令是"随手试一下"的场景，弹错误反而打断。
- */
-async function applyThemeChange(theme: string) {
-  try {
-    // 跨端切换时，旧端的整套预设配色必须一起清掉（见 shouldDropPresetColors）。
-    // 否则 /dark 会写进去一个 "theme": "dark" + 亮色预设 colors 的组合：偏好变了，
-    // 界面却被自定义色压得纹丝不动。set_palette 支持一次写入 theme + colors。
-    const dropPreset = shouldDropPresetColors(parseThemePref(theme));
-    const cfg = dropPreset
-      ? await invoke<Settings>("set_palette", { theme, colors: {} })
-      : await invoke<Settings>("set_theme", { theme });
-    // 提交后预览并入正式配置（wasPreview 见 applyThemeInputs 的 force）。不先清空
-    // 的话，applyTheme 仍会拿预览值去画，落盘的新值就显示不出来。
-    const wasPreview = preview !== null;
-    preview = null;
-    applyConfig(cfg, wasPreview);
-    // 二级列表要重绘，才能把「当前」标记挪到新值上（applyConfig 只在行数变化时自己
-    // render）。直接执行型（`/light`）不在此列：那时 activeCmd 为空，列表该留在原地。
-    if (activeCmd) render();
-  } catch (e) {
-    console.error(e);
-    restoreAfterPreview();
-  }
-}
-
-/**
- * 配色预设的唯一出口：一次写 `theme` + 整套 `colors`，然后自己 apply。
- *
- * 必须一次写：分两次会先落盘一次"新配色 + 旧主题"，原生 color-scheme 会闪一下。
- * 写回理由与 applyThemeChange 相同（own_write 抑制 `settings-changed`）。
- * `palette = null` 表示「默认配色」：清空 colors，主题偏好保持不变。
- */
-async function applyPaletteChange(palette: Palette | null) {
-  try {
-    const cfg = await invoke<Settings>("set_palette", {
-      theme: palette?.theme ?? themePref,
-      colors: palette?.colors ?? {},
-    });
-    const wasPreview = preview !== null;
-    preview = null;
-    applyConfig(cfg, wasPreview);
-    if (activeCmd) render();
-  } catch (e) {
-    console.error(e);
-    // 写盘失败就不能让预览色留在屏幕上 —— 那会看起来像"已经生效了"。
-    restoreAfterPreview();
-  }
-}
-
-/// 撤销预览态并立刻按已提交配置重画。写盘失败时用；预览值从未进过 themePref /
-/// themeConfig，所以撤掉 preview 再 applyTheme 就是唯一的真相。
-function restoreAfterPreview() {
-  if (!preview) return;
-  preview = null;
-  applyTheme();
 }
 
 // Cached icon data URI per launch path, or `null` once we've given up on a row.
@@ -530,29 +360,16 @@ function setActive(i: number) {
 }
 
 /**
- * 选中行 → 预览态。三类行各有各的"选中后会发生什么"，必须与它们真正的动作一一对应：
- *   · 配色预设：整套 colors + 固定深浅端
- *   · 主题三档：只换深浅端，已提交的 colors 保持不变
- *   · 「默认配色」：清空 colors，深浅端保持已提交值
- *
- * 这一行**已经是**当前生效状态时返回 null：回车提交后选中行不会挪走，若继续挂着
- * 预览态，之后 settings.json 的外部修改会被预览值遮住。
+ * 指令二级选项 → 主题动作。模块不认识 `/` 指令 UI 的类型（CommandOption），
+ * 映射留在边缘：有 palette 的是配色预设，三档是主题偏好，「默认配色」归 default。
  */
-function previewForOption(o: CommandOption | undefined): ThemePreview | null {
+function choiceForOption(o: CommandOption | undefined): ThemeChoice | null {
   if (!o) return null;
-  if (o.palette) {
-    return themePref === o.palette.theme && currentPaletteId() === o.palette.id
-      ? null
-      : { kind: "palette", palette: o.palette };
-  }
+  if (o.palette) return { kind: "palette", palette: o.palette };
   if (o.value === "auto" || o.value === "light" || o.value === "dark") {
-    // 与当前主题相同、且不会触发旧端预设清理时，选中它不改变任何东西。
-    if (themePref === o.value && !shouldDropPresetColors(o.value)) return null;
     return { kind: "theme", pref: o.value };
   }
-  if (o.value === "default") {
-    return currentPaletteId() === "default" ? null : { kind: "default" };
-  }
+  if (o.value === "default") return { kind: "default" };
   return null;
 }
 
@@ -560,13 +377,11 @@ function previewForOption(o: CommandOption | undefined): ThemePreview | null {
  * 把 `/theme` 二级列表里选中行的效果实时画到界面上（不写盘）。
  *
  * 两条触发路径：setActive（↑↓ / 悬停）与 render（打字筛选、刚进二级、提交后重绘）。
- * `optRows` 在非二级视图里可能残留上一轮的值，所以用 activeCmd 兜住。
+ * `optRows` 在非二级视图里可能残留上一轮的值，所以用 activeCmd 兜住。已生效项的
+ * 归零与去重都在主题模块里。
  */
 function syncPreview() {
-  const next = previewForOption(activeCmd ? optRows[selected] : undefined);
-  if (previewSignature(next) === previewSignature(preview)) return;
-  preview = next;
-  applyTheme();
+  theme.preview(activeCmd ? choiceForOption(optRows[selected]) : null);
 }
 
 /**
@@ -1144,11 +959,11 @@ win.listen("index-updated", () => loadApps(false));
 // 只有 auto 模式需要跟：显式选了 light/dark 时系统怎么变都与本窗口无关。
 void win.onThemeChanged(({ payload }) => {
   systemTheme = payload;
-  if (themePref === "auto") applyTheme();
+  theme.setSystemTheme(payload);
 });
 
 // Hot-apply a settings.json change the user made by hand (backend watches it).
-// 指令写回走的是另一条路（applyThemeChange），拿不到这个事件 —— 理由见那里的注释。
+// 指令写回由 theme.commit 自己应用返回的配置（后端 own_write 抑制事件）。
 win.listen<Settings>("settings-changed", (e) => applyConfig(e.payload));
 
 input.addEventListener("focus", render);
@@ -1170,8 +985,9 @@ function prewarmEmojiFont() {
 
 (async () => {
   prewarmEmojiFont();
-  // 系统主题先就位：Tauri 的初值比 matchMedia 可靠（理由见 applyTheme 上方）。
+  // 系统主题先就位：Tauri 的初值比 matchMedia 可靠（理由见主题块注释）。
   systemTheme = (await win.theme().catch(() => null)) ?? systemTheme;
+  theme.setSystemTheme(systemTheme);
   let settings: Settings | null = null;
   try {
     settings = await invoke<Settings>("get_config");
@@ -1183,7 +999,7 @@ function prewarmEmojiFont() {
     console.error(e);
   }
   // 首次应用等配置读完（或读取失败）之后：否则会先按默认深色画一帧、再跳成浅色。
-  applyThemeInputs(parseThemePref(settings?.theme), settings?.colors);
+  theme.applySettings(settings?.theme, settings?.colors);
   await loadApps(true);
   input.focus();
 })();
