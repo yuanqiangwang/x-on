@@ -100,6 +100,23 @@ function prefixOrExact(hay: string, needle: string): boolean {
   return hay.startsWith(needle);
 }
 
+// tier 7（子序列）门槛：模糊捡字母只在查询够长、且覆盖了命中键足够比例时才成立。
+// 否则 "qq" 会在「碎片整理和优化驱动器」里经 qu / qi 捡出两个 q，长名碎片整屏都是。
+// 覆盖率 = 查询长度 / 命中键长度（去空白的小写键）；拼音侧只在 init（音节首字母串，
+// 纯 ASCII 时即去空格原文）上做子序列，full 全拼不参与——用户的最小输入单位是
+// 「一个字的首字母」，不是「音节内部某个散落字母」。
+const MIN_SUBSEQ_LEN = 3;
+const MIN_SUBSEQ_COVERAGE = 1 / 3;
+
+/** tier 7 的命中键：小写、去空白，命中与覆盖率分母共用。 */
+function subseqKey(s: string): string {
+  return s.toLowerCase().replace(/\s+/g, "");
+}
+
+function passesSubseqGate(q: string, key: string): boolean {
+  return q.length >= MIN_SUBSEQ_LEN && q.length >= key.length * MIN_SUBSEQ_COVERAGE;
+}
+
 // ---------------------------------------------------------------------------
 // frecency 权重（ADR 0002）：分桶衰减 × log2(次数)。
 // 用分桶而不是连续指数衰减，是为了让权重大小可读、可手改，且不受系统时钟回拨影响。
@@ -271,12 +288,22 @@ export class AppMatcher {
       return { tier: 6, len, literal: inName };
     }
 
-    const seqName = isSubsequence(t, name);
-    const seqFull = isSubsequence(t, full);
-    if (seqName || seqFull) {
-      const len = Math.min(seqName ? name.length : Infinity, seqFull ? full.length : Infinity);
-      return { tier: 7, len, literal: seqName };
+    // tier 7：字面名子序列 + 拼音音节首字母串（init）子序列，两者共用长度与覆盖率门槛。
+    const qKey = subseqKey(t);
+    const nameKey = subseqKey(raw);
+    let seqLen = Infinity;
+    let seqLiteral = false;
+    if (passesSubseqGate(qKey, nameKey) && isSubsequence(qKey, nameKey)) {
+      seqLen = nameKey.length;
+      seqLiteral = true;
     }
+    if (init && passesSubseqGate(qKey, init) && isSubsequence(qKey, init)) {
+      if (init.length < seqLen) {
+        seqLen = init.length;
+        seqLiteral = false;
+      }
+    }
+    if (seqLen !== Infinity) return { tier: 7, len: seqLen, literal: seqLiteral };
     return null;
   }
 }

@@ -9,7 +9,7 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "test": "node --test src/theme.test.ts",
+    "test": "node --test src/theme.test.ts src/matcher.test.ts",
     "bench": "pwsh -NoProfile -ExecutionPolicy Bypass -File benchmarks/bench.ps1",
     "tauri": "tauri"
   },
