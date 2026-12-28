@@ -363,21 +363,73 @@ pub fn default_color_pairs(mode: ThemeMode) -> [(&'static str, &'static str); 17
     }
 }
 
+/// Resolved 17 colors (RGBA straight 0..1) with one named field per color token.
+/// Named fields replace positional indexing so token order is no longer part of
+/// the core → native interface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolvedColors {
+    pub bg: [f32; 4],
+    pub bg_raised: [f32; 4],
+    pub text: [f32; 4],
+    pub text_head: [f32; 4],
+    pub muted: [f32; 4],
+    pub accent: [f32; 4],
+    pub accent_dim: [f32; 4],
+    pub accent_faint: [f32; 4],
+    pub accent_row: [f32; 4],
+    pub accent_zero: [f32; 4],
+    pub border_raised: [f32; 4],
+    pub hover: [f32; 4],
+    pub border: [f32; 4],
+    pub sub_on_accent: [f32; 4],
+    pub glow_color: [f32; 4],
+    pub shadow_1: [f32; 4],
+    pub shadow_2: [f32; 4],
+}
+
+impl ResolvedColors {
+    pub fn from_appearance(app: &ThemeAppearance) -> Self {
+        let defaults = default_color_pairs(app.theme);
+        let pick = |key: &str| -> [f32; 4] {
+            let def = defaults
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| *v)
+                .unwrap_or("transparent");
+            let chosen = app
+                .colors
+                .get(key)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(def);
+            parse_css_color(chosen).unwrap_or_else(|| parse_css_color(def).unwrap_or([0.0; 4]))
+        };
+        Self {
+            bg: pick("bg"),
+            bg_raised: pick("bg-raised"),
+            text: pick("text"),
+            text_head: pick("text-head"),
+            muted: pick("muted"),
+            accent: pick("accent"),
+            accent_dim: pick("accent-dim"),
+            accent_faint: pick("accent-faint"),
+            accent_row: pick("accent-row"),
+            accent_zero: pick("accent-zero"),
+            border_raised: pick("border-raised"),
+            hover: pick("hover"),
+            border: pick("border"),
+            sub_on_accent: pick("sub-on-accent"),
+            glow_color: pick("glow-color"),
+            shadow_1: pick("shadow-1"),
+            shadow_2: pick("shadow-2"),
+        }
+    }
+}
+
 /// Resolved 17 colors (RGBA straight 0..1) for the appearance — theme defaults
 /// overridden by non-empty trimmed values from `appearance.colors` for known keys.
-pub fn resolved_colors(app: &ThemeAppearance) -> [[f32; 4]; 17] {
-    let defaults = default_color_pairs(app.theme);
-    let mut out = [[0.0f32; 4]; 17];
-    for (i, (key, def)) in defaults.iter().enumerate() {
-        let chosen = app
-            .colors
-            .get(*key)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(def);
-        out[i] = parse_css_color(chosen).unwrap_or_else(|| parse_css_color(def).unwrap());
-    }
-    out
+pub fn resolved_colors(app: &ThemeAppearance) -> ResolvedColors {
+    ResolvedColors::from_appearance(app)
 }
 
 fn hex_val(c: char) -> Option<u8> {
@@ -524,6 +576,55 @@ mod tests {
                 assert!(p.colors.contains_key(k), "{} missing {k}", p.id);
             }
         }
+    }
+
+    fn resolved_field(c: &ResolvedColors, key: &str) -> [f32; 4] {
+        match key {
+            "bg" => c.bg,
+            "bg-raised" => c.bg_raised,
+            "text" => c.text,
+            "text-head" => c.text_head,
+            "muted" => c.muted,
+            "accent" => c.accent,
+            "accent-dim" => c.accent_dim,
+            "accent-faint" => c.accent_faint,
+            "accent-row" => c.accent_row,
+            "accent-zero" => c.accent_zero,
+            "border-raised" => c.border_raised,
+            "hover" => c.hover,
+            "border" => c.border,
+            "sub-on-accent" => c.sub_on_accent,
+            "glow-color" => c.glow_color,
+            "shadow-1" => c.shadow_1,
+            "shadow-2" => c.shadow_2,
+            other => panic!("unmapped token {other}"),
+        }
+    }
+
+    #[test]
+    fn resolved_colors_named_fields_match_defaults_and_overrides() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let app = ThemeAppearance { theme: mode, colors: ThemeColors::new() };
+            let resolved = resolved_colors(&app);
+            for (k, v) in default_color_pairs(mode) {
+                assert_eq!(
+                    resolved_field(&resolved, k),
+                    parse_css_color(v).unwrap(),
+                    "default mismatch for {k} ({mode:?})"
+                );
+            }
+        }
+
+        // A user override must land on its own named field only.
+        let mut overrides = ThemeColors::new();
+        overrides.insert("accent".into(), "#ff8800".into());
+        overrides.insert("bg-raised".into(), "rgba(10, 20, 30, 0.5)".into());
+        let base = resolved_colors(&ThemeAppearance { theme: ThemeMode::Dark, colors: ThemeColors::new() });
+        let custom = resolved_colors(&ThemeAppearance { theme: ThemeMode::Dark, colors: overrides });
+        assert_eq!(custom.accent, parse_css_color("#ff8800").unwrap());
+        assert_eq!(custom.bg_raised, parse_css_color("rgba(10, 20, 30, 0.5)").unwrap());
+        assert_eq!(custom.bg, base.bg);
+        assert_eq!(custom.accent_row, base.accent_row);
     }
 
     #[test]

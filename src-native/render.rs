@@ -25,6 +25,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 use crate::edit::{floor_boundary, EditBuffer};
+use xon_core::theme::ResolvedColors;
 
 pub const WIN_W: f32 = 640.0;
 pub const CHROME_H: f32 = 94.0;
@@ -33,19 +34,6 @@ pub const GAP: f32 = 8.0;
 pub const INPUT_X: f32 = 40.0;
 pub const INPUT_RIGHT: f32 = WIN_W - 16.0;
 pub const LIST_TOP: f32 = 61.0;
-
-// Token indices into THEME_COLOR_KEYS (verified order in core::theme).
-const C_BG: usize = 0;
-const C_TEXT: usize = 2;
-const C_TEXT_HEAD: usize = 3;
-const C_MUTED: usize = 4;
-const C_ACCENT: usize = 5;
-const C_ACCENT_DIM: usize = 6;
-const C_ACCENT_ROW: usize = 8;
-const C_ACCENT_ZERO: usize = 9;
-const C_HOVER: usize = 11;
-const C_BORDER: usize = 12;
-const C_SUB_ON_ACCENT: usize = 13;
 
 pub fn logical_height(show_list: bool, visible_rows: usize) -> f32 {
     CHROME_H + if show_list {
@@ -113,7 +101,7 @@ impl Drop for Fonts {
 pub struct Renderer {
     fonts: Fonts,
     font_name: String,
-    colors: [[f32; 4]; 17],
+    colors: ResolvedColors,
     dpi: f32,
     pub scroll_x: f32,
     scratch_dc: HDC,
@@ -234,7 +222,7 @@ impl Renderer {
         _hwnd: HWND,
         dpi: f32,
         font_name: &str,
-        colors: [[f32; 4]; 17],
+        colors: ResolvedColors,
     ) -> windows::core::Result<Self> {
         let family = if font_name.trim().is_empty() { "Microsoft YaHei" } else { font_name.trim() };
         unsafe {
@@ -266,7 +254,7 @@ impl Renderer {
         }
     }
 
-    pub fn set_theme(&mut self, colors: [[f32; 4]; 17]) {
+    pub fn set_theme(&mut self, colors: ResolvedColors) {
         self.colors = colors;
     }
 
@@ -453,8 +441,8 @@ impl Renderer {
         } else {
             70.0
         };
-        let c_key = colorref_for(self.colors[C_ACCENT], self.colors[C_BG]);
-        let c_lbl = colorref_for(self.colors[C_MUTED], self.colors[C_BG]);
+        let c_key = colorref_for(self.colors.accent, self.colors.bg);
+        let c_lbl = colorref_for(self.colors.muted, self.colors.bg);
         unsafe {
             let old_font = SelectObject(mdc, HGDIOBJ(self.fonts.footer.0));
             let old_align = SetTextAlign(mdc, TA_BASELINE);
@@ -551,7 +539,7 @@ impl Renderer {
 
     fn draw_letter_str(&self, mdc: HDC, s: &str, y: f32) {
         let scale = self.dpi / 96.0;
-        let border_col = colorref_for(self.colors[C_BORDER], self.colors[C_BG]);
+        let border_col = colorref_for(self.colors.border, self.colors.bg);
         let pen = pen_for(border_col, scale);
         unsafe {
             let null_brush = GetStockObject(NULL_BRUSH);
@@ -575,7 +563,7 @@ impl Renderer {
             mdc,
             &wide(s),
             self.fonts.letter,
-            colorref_for(self.colors[C_ACCENT], self.colors[C_BG]),
+            colorref_for(self.colors.accent, self.colors.bg),
             D2D_RECT_F { left: 50.0, top: y + 6.0, right: 74.0, bottom: y + 30.0 },
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
@@ -588,7 +576,7 @@ impl Renderer {
 
     fn draw_magnifier_and_gradient(&self, mdc: HDC) {
         let scale = self.dpi / 96.0;
-        let muted = colorref_for(self.colors[C_MUTED], self.colors[C_BG]);
+        let muted = colorref_for(self.colors.muted, self.colors.bg);
         let pen = pen_for(muted, 1.6 * scale);
         unsafe {
             let null_brush = GetStockObject(NULL_BRUSH);
@@ -611,8 +599,8 @@ impl Renderer {
             let x_mid = l0 + ((px(WIN_W - 16.0, scale) - l0) as f32 * 0.72).round() as i32;
             let r2 = px(WIN_W - 16.0, scale);
             let b2 = px(53.0, scale);
-            let c_start = blend_rgb(self.colors[C_ACCENT_DIM], self.colors[C_BG]);
-            let c_end = blend_rgb(self.colors[C_ACCENT_ZERO], self.colors[C_BG]);
+            let c_start = blend_rgb(self.colors.accent_dim, self.colors.bg);
+            let c_end = blend_rgb(self.colors.accent_zero, self.colors.bg);
             let tv = |x: i32, y: i32, rgb: (u8, u8, u8)| TRIVERTEX {
                 x,
                 y,
@@ -680,7 +668,7 @@ impl Renderer {
 
             let mdc = self.buf_dc;
             let scale = self.dpi / 96.0;
-            let bg_rgb = blend_rgb(self.colors[C_BG], self.colors[C_BG]);
+            let bg_rgb = blend_rgb(self.colors.bg, self.colors.bg);
             let bg_brush = solid_brush(bg_rgb);
             let full = RECT { left: 0, top: 0, right: pw, bottom: ph };
             FillRect(mdc, &full, bg_brush);
@@ -711,7 +699,7 @@ impl Renderer {
                 let left = (origin_x + widths[a]).clamp(INPUT_X - 3.0, INPUT_RIGHT + 3.0);
                 let right = (origin_x + widths[b]).clamp(INPUT_X - 3.0, INPUT_RIGHT + 3.0);
                 if right > left {
-                    let sel_brush = solid_brush(blend_over_u8(self.colors[C_ACCENT_ROW], bg_rgb));
+                    let sel_brush = solid_brush(blend_over_u8(self.colors.accent_row, bg_rgb));
                     let sr = RECT {
                         left: px(left, scale),
                         top: px(16.0, scale),
@@ -728,12 +716,12 @@ impl Renderer {
                     mdc,
                     &wide("搜索应用…"),
                     self.fonts.input,
-                    colorref_over(self.colors[C_MUTED], bg_rgb),
+                    colorref_over(self.colors.muted, bg_rgb),
                     D2D_RECT_F { left: INPUT_X, top: 12.0, right: INPUT_RIGHT, bottom: 44.0 },
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
             } else {
-                let txt_color = colorref_over(self.colors[C_ACCENT], bg_rgb);
+                let txt_color = colorref_over(self.colors.accent, bg_rgb);
                 let old_font = SelectObject(mdc, HGDIOBJ(self.fonts.input.0));
                 let old_color = SetTextColor(mdc, txt_color);
                 let old_align = SetTextAlign(mdc, TA_BASELINE);
@@ -761,7 +749,7 @@ impl Renderer {
                     let ul = (origin_x + widths[s]).clamp(INPUT_X - 3.0, INPUT_RIGHT + 3.0);
                     let ur = (origin_x + widths[e]).clamp(INPUT_X - 3.0, INPUT_RIGHT + 3.0);
                     if ur > ul {
-                        let ub = solid_brush(blend_over_u8(self.colors[C_ACCENT], bg_rgb));
+                        let ub = solid_brush(blend_over_u8(self.colors.accent, bg_rgb));
                         let h = (scale).round().max(1.0) as i32;
                         let top = px(38.5, scale);
                         let urct = RECT { left: px(ul, scale), top, right: px(ur, scale), bottom: top + h };
@@ -773,7 +761,7 @@ impl Renderer {
 
             let cx_dip = origin_x + caret_rel_x;
             if cx_dip >= INPUT_X - 2.0 && cx_dip <= INPUT_RIGHT + 2.0 {
-                let cb = solid_brush(blend_over_u8(self.colors[C_ACCENT], bg_rgb));
+                let cb = solid_brush(blend_over_u8(self.colors.accent, bg_rgb));
                 let cw = (1.5 * scale).round().max(1.0) as i32;
                 let crct = RECT {
                     left: px(cx_dip, scale),
@@ -794,7 +782,7 @@ impl Renderer {
                             mdc,
                             &wide(&r.name),
                             self.fonts.sub,
-                            colorref_over(self.colors[C_MUTED], bg_rgb),
+                            colorref_over(self.colors.muted, bg_rgb),
                             D2D_RECT_F { left: 27.0, top: y + 10.0, right: 613.0, bottom: y + 26.0 },
                             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                         );
@@ -804,8 +792,8 @@ impl Renderer {
                     let (cl, ct, cr2, cb) = (18.0, y, WIN_W - 18.0, y + 36.0);
                     let d = (16.0 * scale).round() as i32;
                     if r.selected {
-                        let fill = solid_brush(blend_over_u8(self.colors[C_ACCENT_ROW], bg_rgb));
-                        let pen = pen_for(colorref_over(self.colors[C_ACCENT_DIM], bg_rgb), scale);
+                        let fill = solid_brush(blend_over_u8(self.colors.accent_row, bg_rgb));
+                        let pen = pen_for(colorref_over(self.colors.accent_dim, bg_rgb), scale);
                         let old_pen = SelectObject(mdc, HGDIOBJ(pen.0));
                         let old_br = SelectObject(mdc, HGDIOBJ(fill.0));
                         let _ = RoundRect(mdc, px(cl, scale), px(ct, scale), px(cr2, scale), px(cb, scale), d, d);
@@ -814,7 +802,7 @@ impl Renderer {
                         let _ = DeleteObject(HGDIOBJ(pen.0));
                         let _ = DeleteObject(HGDIOBJ(fill.0));
                     } else if r.hover {
-                        let fill = solid_brush(blend_over_u8(self.colors[C_HOVER], bg_rgb));
+                        let fill = solid_brush(blend_over_u8(self.colors.hover, bg_rgb));
                         let old_br = SelectObject(mdc, HGDIOBJ(fill.0));
                         let old_pen = SelectObject(mdc, GetStockObject(NULL_PEN));
                         let _ = RoundRect(mdc, px(cl, scale), px(ct, scale), px(cr2, scale), px(cb, scale), d, d);
@@ -827,7 +815,7 @@ impl Renderer {
                         mdc,
                         &wide(&(r.idx + 1).to_string()),
                         self.fonts.idx,
-                        colorref_over(if r.selected { self.colors[C_ACCENT] } else { self.colors[C_MUTED] }, bg_rgb),
+                        colorref_over(if r.selected { self.colors.accent } else { self.colors.muted }, bg_rgb),
                         D2D_RECT_F { left: 27.0, top: y + 10.0, right: 42.0, bottom: y + 26.0 },
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                     );
@@ -841,7 +829,7 @@ impl Renderer {
                                     mdc,
                                     &wide(e),
                                     self.fonts.emoji_text,
-                                    colorref_over(self.colors[C_TEXT], bg_rgb),
+                                    colorref_over(self.colors.text, bg_rgb),
                                     D2D_RECT_F { left: 50.0, top: y + 6.0, right: 74.0, bottom: y + 30.0 },
                                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                                 );
@@ -858,7 +846,7 @@ impl Renderer {
                         None => {}
                     }
 
-                    let name_col = if r.selected { self.colors[C_ACCENT] } else { self.colors[C_TEXT_HEAD] };
+                    let name_col = if r.selected { self.colors.accent } else { self.colors.text_head };
                     self.draw_text_rect(
                         mdc,
                         &wide(&r.name),
@@ -869,11 +857,11 @@ impl Renderer {
                     );
                     if let Some(sub) = r.sub.as_deref().filter(|s| !s.is_empty()) {
                         let sub_col = if r.sub_current {
-                            self.colors[C_ACCENT]
+                            self.colors.accent
                         } else if r.selected {
-                            self.colors[C_SUB_ON_ACCENT]
+                            self.colors.sub_on_accent
                         } else {
-                            self.colors[C_MUTED]
+                            self.colors.muted
                         };
                         self.draw_text_rect(
                             mdc,
