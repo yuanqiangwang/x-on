@@ -2,6 +2,7 @@
 
 mod edit;
 mod emoji_assets;
+mod layout;
 mod render;
 mod tray;
 
@@ -71,7 +72,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use edit::EditBuffer;
-use render::{logical_height, AvatarSpec, FooterView, Renderer, RowView, CHROME_H, INPUT_RIGHT, INPUT_X, LIST_TOP, ROW_H, WIN_W};
+use layout::{logical_height, CHROME_H, INPUT_RIGHT, INPUT_X};
+use render::{AvatarSpec, FooterView, Renderer, RowView};
 use tray::{MenuItem, Tray};
 
 const WINDOW_CLASS: &str = "XonNativeWindow";
@@ -243,7 +245,7 @@ impl App {
         let icon_cache = xon_core::icon_cache::IconCache::new(dir.clone());
         let mut theme_module = xon_core::theme::ThemeModule::new(system_theme);
         theme_module.apply_settings(Some(&cfg.theme), &cfg.colors);
-        let icon_target_px = (24.0 * dpi / 96.0).round().max(16.0) as u32;
+        let icon_target_px = layout::icon_px(dpi);
         Self {
             dir,
             store,
@@ -799,9 +801,7 @@ impl App {
     }
 
     fn resize_window(&self, hwnd: HWND) {
-        let scale = self.dpi / 96.0;
-        let pw = (WIN_W * scale).round() as i32;
-        let ph = (self.logical_h * scale).round() as i32;
+        let (pw, ph) = layout::window_px(self.dpi, self.logical_h);
         unsafe {
             let _ = SetWindowPos(hwnd, None, 0, 0, pw, ph, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
@@ -861,7 +861,7 @@ impl App {
                 let d = GetDpiForWindow(hwnd);
                 if d > 0 { self.dpi = d as f32; }
             }
-            self.icon_target_px.store((24.0 * self.dpi / 96.0).round().max(16.0) as u32, std::sync::atomic::Ordering::Relaxed);
+            self.icon_target_px.store(layout::icon_px(self.dpi), std::sync::atomic::Ordering::Relaxed);
             if let Some(r) = self.renderer.as_mut() {
                 r.set_dpi(self.dpi);
                 r.scroll_x = 0.0;
@@ -874,9 +874,7 @@ impl App {
                 dwFlags: 0,
             };
             let _ = GetMonitorInfoW(hmon, &mut mi);
-            let scale = self.dpi / 96.0;
-            let pw = (WIN_W * scale).round() as i32;
-            let ph = (self.logical_h * scale).round() as i32;
+            let (pw, ph) = layout::window_px(self.dpi, self.logical_h);
             let ww = mi.rcWork.right - mi.rcWork.left;
             let wh = mi.rcWork.bottom - mi.rcWork.top;
             let x = mi.rcWork.left + (ww - pw).max(0) / 2;
@@ -1304,10 +1302,10 @@ fn mouse_dip(state: &App, lparam: LPARAM) -> (f32, f32) {
 }
 
 fn hit_row(state: &App, ly: f32) -> Option<usize> {
-    if !state.show_list || ly < LIST_TOP {
+    if !state.show_list {
         return None;
     }
-    let r = ((ly - LIST_TOP) / ROW_H).floor().max(0.0) as usize;
+    let r = layout::row_index_at(ly)?;
     if r < state.row_actions.len() && r < state.row_count {
         Some(r)
     } else {
@@ -1317,7 +1315,7 @@ fn hit_row(state: &App, ly: f32) -> Option<usize> {
 
 unsafe fn set_caret_from_mouse(hwnd: HWND, state: &mut App, lparam: LPARAM, extend: bool) {
     let (lx, ly) = mouse_dip(state, lparam);
-    if ly < 56.0 {
+    if layout::input_hit(ly) {
         if let Some(r) = state.renderer.as_ref() {
             let pos = r.hit_test_input(&state.edit, lx.clamp(INPUT_X, INPUT_RIGHT), ly);
             state.edit.set_caret_rendered(pos, extend);
@@ -1593,14 +1591,12 @@ unsafe extern "system" fn wnd_proc(
             let new_dpi = ((wparam.0 >> 16) & 0xffff) as f32;
             if new_dpi > 0.0 {
                 state.dpi = new_dpi;
-                state.icon_target_px.store((24.0 * new_dpi / 96.0).round().max(16.0) as u32, std::sync::atomic::Ordering::Relaxed);
+                state.icon_target_px.store(layout::icon_px(new_dpi), std::sync::atomic::Ordering::Relaxed);
                 if let Some(r) = state.renderer.as_mut() { r.set_dpi(new_dpi); }
             }
             if lparam.0 != 0 {
                 let r = &*(lparam.0 as *const RECT);
-                let scale = state.dpi / 96.0;
-                let pw = (WIN_W * scale).round() as i32;
-                let ph = (state.logical_h * scale).round() as i32;
+                let (pw, ph) = layout::window_px(state.dpi, state.logical_h);
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, pw, ph, SWP_NOZORDER | SWP_NOACTIVATE);
             }
             state.draw(hwnd);
@@ -1731,7 +1727,7 @@ unsafe extern "system" fn wnd_proc(
                 state.set_active(row as i32, hwnd);
             } else {
                 state.mouse_down_row = None;
-                if ly < 56.0 {
+                if layout::input_hit(ly) {
                     state.mouse_drag = true;
                     SetCapture(hwnd);
                     set_caret_from_mouse(hwnd, state, lparam, key_down(VK_SHIFT.0));
@@ -2144,9 +2140,7 @@ fn main() {
         let mut dy = 96u32;
         let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
         let dpi = dx as f32;
-        let scale = dpi / 96.0;
-        let pw = (WIN_W * scale).round() as i32;
-        let ph = (CHROME_H * scale).round() as i32;
+        let (pw, ph) = layout::window_px(dpi, CHROME_H);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             rcMonitor: RECT::default(),

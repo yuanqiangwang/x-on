@@ -25,23 +25,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 use crate::edit::{floor_boundary, EditBuffer};
+use crate::layout::{
+    footer_text_y, px, row_rect, ICON_SLOT_DIP, INPUT_RIGHT, INPUT_X, LIST_TOP, ROW_H, WIN_W,
+};
 use xon_core::theme::ResolvedColors;
-
-pub const WIN_W: f32 = 640.0;
-pub const CHROME_H: f32 = 94.0;
-pub const ROW_H: f32 = 38.0;
-pub const GAP: f32 = 8.0;
-pub const INPUT_X: f32 = 40.0;
-pub const INPUT_RIGHT: f32 = WIN_W - 16.0;
-pub const LIST_TOP: f32 = 61.0;
-
-pub fn logical_height(show_list: bool, visible_rows: usize) -> f32 {
-    CHROME_H + if show_list {
-        GAP + visible_rows.max(1) as f32 * ROW_H
-    } else {
-        0.0
-    }
-}
 
 #[derive(Clone, Debug)]
 pub enum AvatarSpec {
@@ -202,10 +189,6 @@ fn solid_brush(rgb: (u8, u8, u8)) -> HBRUSH {
 
 fn pen_for(color: COLORREF, width_px: f32) -> HPEN {
     unsafe { CreatePen(PS_SOLID, (width_px.round() as i32).max(1), color) }
-}
-
-fn px(v: f32, scale: f32) -> i32 {
-    (v * scale).round() as i32
 }
 
 fn px_rect(r: D2D_RECT_F, scale: f32) -> RECT {
@@ -436,11 +419,7 @@ impl Renderer {
         }
         total_w += 12.0 * groups.len().saturating_sub(1) as f32;
         let mut x = ((WIN_W - total_w) * 0.5).max(16.0);
-        let footer_text_y = if f.show_list {
-            78.0 + (rows_count.max(1) as f32) * ROW_H
-        } else {
-            70.0
-        };
+        let footer_text_y = footer_text_y(f.show_list, rows_count);
         let c_key = colorref_for(self.colors.accent, self.colors.bg);
         let c_lbl = colorref_for(self.colors.muted, self.colors.bg);
         unsafe {
@@ -519,8 +498,8 @@ impl Renderer {
                 mdc,
                 px(50.0, scale),
                 px(y_dip + 6.0, scale),
-                px(24.0, scale),
-                px(24.0, scale),
+                px(ICON_SLOT_DIP, scale),
+                px(ICON_SLOT_DIP, scale),
                 self.bmp_dc,
                 0,
                 0,
@@ -789,14 +768,14 @@ impl Renderer {
                         continue;
                     }
 
-                    let (cl, ct, cr2, cb) = (18.0, y, WIN_W - 18.0, y + 36.0);
+                    let (cl, ct, cr2, cb) = row_rect(i, self.dpi);
                     let d = (16.0 * scale).round() as i32;
                     if r.selected {
                         let fill = solid_brush(blend_over_u8(self.colors.accent_row, bg_rgb));
                         let pen = pen_for(colorref_over(self.colors.accent_dim, bg_rgb), scale);
                         let old_pen = SelectObject(mdc, HGDIOBJ(pen.0));
                         let old_br = SelectObject(mdc, HGDIOBJ(fill.0));
-                        let _ = RoundRect(mdc, px(cl, scale), px(ct, scale), px(cr2, scale), px(cb, scale), d, d);
+                        let _ = RoundRect(mdc, cl, ct, cr2, cb, d, d);
                         SelectObject(mdc, old_pen);
                         SelectObject(mdc, old_br);
                         let _ = DeleteObject(HGDIOBJ(pen.0));
@@ -805,7 +784,7 @@ impl Renderer {
                         let fill = solid_brush(blend_over_u8(self.colors.hover, bg_rgb));
                         let old_br = SelectObject(mdc, HGDIOBJ(fill.0));
                         let old_pen = SelectObject(mdc, GetStockObject(NULL_PEN));
-                        let _ = RoundRect(mdc, px(cl, scale), px(ct, scale), px(cr2, scale), px(cb, scale), d, d);
+                        let _ = RoundRect(mdc, cl, ct, cr2, cb, d, d);
                         SelectObject(mdc, old_pen);
                         SelectObject(mdc, old_br);
                         let _ = DeleteObject(HGDIOBJ(fill.0));
