@@ -207,6 +207,7 @@ struct App {
     icon_pixels: HashMap<String, (Vec<u8>, u32, u32)>,
     icon_tries: HashMap<String, u32>,
     icon_queued: HashSet<String>,
+    icon_hi_requested: HashSet<String>,
     icon_queue: IconQueue,
     icon_results: Arc<Mutex<HashMap<String, Option<(Vec<u8>, u32, u32)>>>>,
     icon_target_px: Arc<std::sync::atomic::AtomicU32>,
@@ -269,6 +270,7 @@ impl App {
             icon_pixels: HashMap::new(),
             icon_tries: HashMap::new(),
             icon_queued: HashSet::new(),
+            icon_hi_requested: HashSet::new(),
             icon_queue,
             icon_results,
             icon_target_px: Arc::new(std::sync::atomic::AtomicU32::new(icon_target_px)),
@@ -582,22 +584,48 @@ impl App {
     }
 
     fn decode_visible_cached_icons(&mut self) {
+        let target_px = self.icon_target_px.load(std::sync::atomic::Ordering::Relaxed).max(16);
+        let mut upgrade: Vec<(String, Option<String>, u32)> = Vec::new();
         for &ai in &self.filtered {
             let app = &self.matcher.apps()[ai];
             let p = &app.launch_path;
-            if xon_core::is_system_uri(p) || self.icon_pixels.contains_key(p) {
+            if xon_core::is_system_uri(p) {
                 continue;
             }
-            let uri = app.icon.clone().or_else(|| self.icon_cache.lookup_disk(p));
-            if let Some(uri) = &uri {
-                if let Some(pixels) = xon_core::icons::decode_png_data_uri(uri) {
-                    if self.icon_pixels.len() >= 128 {
-                        let drop: Vec<String> = self.icon_pixels.keys().take(32).cloned().collect();
-                        for k in drop { self.icon_pixels.remove(&k); }
+            if !self.icon_pixels.contains_key(p) {
+                let uri = app.icon.clone().or_else(|| self.icon_cache.lookup_disk(p));
+                if let Some(uri) = &uri {
+                    if let Some(pixels) = xon_core::icons::decode_png_data_uri(uri) {
+                        if self.icon_pixels.len() >= 128 {
+                            let drop: Vec<String> = self.icon_pixels.keys().take(32).cloned().collect();
+                            for k in drop { self.icon_pixels.remove(&k); }
+                        }
+                        self.icon_pixels.insert(p.clone(), pixels);
                     }
-                    self.icon_pixels.insert(p.clone(), pixels);
                 }
             }
+            // Cache entries not matching exact physical slot size (legacy 32px/64px icons, or DPI
+            // change) blur under GDI AlphaBlend stretch. Show them immediately as a placeholder and
+            // queue one background re-extract at exact target_px, then persist back to disk cache.
+            if let Some((_, w, h)) = self.icon_pixels.get(p) {
+                if (*w != target_px || *h != target_px)
+                    && !self.icon_hi_requested.contains(p)
+                    && !self.icon_queued.contains(p)
+                    && self.icon_tries.get(p).copied().unwrap_or(0) < MAX_ICON_TRIES
+                {
+                    self.icon_hi_requested.insert(p.clone());
+                    self.icon_queued.insert(p.clone());
+                    upgrade.push((p.clone(), None, target_px));
+                }
+            }
+        }
+        if !upgrade.is_empty() {
+            let (lock, cvar) = &*self.icon_queue;
+            let mut q = lock.lock().unwrap();
+            for item in upgrade {
+                q.push_back(item);
+            }
+            cvar.notify_all();
         }
     }
 
@@ -1808,6 +1836,103 @@ fn start_index_worker(
     });
 }
 
+fn run_icon_extract_helper(in_path: &std::path::Path, out_path: &std::path::Path) -> ! {
+    // Initialize COM once for this short-lived process so shell image factory doesn't re-init per icon.
+    let _com = xon_core::store::ComGuard::apartment();
+    let jobs: Vec<(String, u32)> = std::fs::read(in_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let out: Vec<(String, Option<String>)> = jobs
+        .into_iter()
+        .map(|(path, target_px)| {
+            let uri = xon_core::icons::extract_icon_rgba(&path, target_px)
+                .and_then(|(rgba, w, h)| xon_core::icons::encode_png_data_uri(&rgba, w, h).ok());
+            (path, uri)
+        })
+        .collect();
+    let ok = serde_json::to_vec(&out)
+        .ok()
+        .and_then(|bytes| std::fs::write(out_path, bytes).ok())
+        .is_some();
+    std::process::exit(if ok { 0 } else { 1 });
+}
+
+/// Extract a batch of icons in a short-lived child process so shell icon-handler COM DLLs and
+/// image caches are released when it exits instead of accumulating in the launcher. Returns
+/// (decoded pixels by path, fresh PNG URIs for disk cache). Falls back in-process if helper fails.
+fn extract_icons_batch_isolated(jobs: &[(String, u32)]) -> (HashMap<String, Option<(Vec<u8>, u32, u32)>>, HashMap<String, Option<String>>) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let base = std::env::temp_dir();
+    let tag = format!("{}-{}", std::process::id(), nanos);
+    let in_p = base.join(format!("xon-icons-in-{tag}.json"));
+    let out_p = base.join(format!("xon-icons-out-{tag}.json"));
+
+    let mut out: HashMap<String, Option<(Vec<u8>, u32, u32)>> = HashMap::new();
+    let mut fresh_uris: HashMap<String, Option<String>> = HashMap::new();
+
+    let mut helper_ok = false;
+    if let Ok(exe) = std::env::current_exe() {
+        if serde_json::to_vec(jobs).ok().and_then(|b| std::fs::write(&in_p, b).ok()).is_some() {
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("--icon-extract-helper").arg(&in_p).arg(&out_p).creation_flags(CREATE_NO_WINDOW);
+            cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            if let Ok(mut child) = cmd.spawn() {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                let exited_ok = loop {
+                    match child.try_wait() {
+                        Ok(Some(s)) => break s.success(),
+                        Ok(None) => {
+                            if std::time::Instant::now() >= deadline {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                break false;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                        Err(_) => break false,
+                    }
+                };
+                if exited_ok {
+                    if let Some(list) = std::fs::read(&out_p).ok().and_then(|b| serde_json::from_slice::<Vec<(String, Option<String>)>>(&b).ok()) {
+                        helper_ok = true;
+                        for (path, uri_opt) in list {
+                            let pixels = uri_opt.as_deref().and_then(xon_core::icons::decode_png_data_uri);
+                            fresh_uris.insert(path.clone(), uri_opt);
+                            out.insert(path, pixels);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&in_p);
+    let _ = std::fs::remove_file(&out_p);
+
+    if !helper_ok {
+        // Fallback: extract in-process (still keeps exact-size crisp icons).
+        for (path, target_px) in jobs {
+            let res = xon_core::icons::extract_icon_rgba(path, *target_px);
+            if let Some((rgba, w, h)) = &res {
+                if let Ok(uri) = xon_core::icons::encode_png_data_uri(rgba, *w, *h) {
+                    fresh_uris.insert(path.clone(), Some(uri));
+                }
+            }
+            out.insert(path.clone(), res);
+        }
+    }
+    // Guarantee an entry for every requested path so icon_queued clears and tries are bounded.
+    for (path, _) in jobs {
+        out.entry(path.clone()).or_insert(None);
+    }
+    (out, fresh_uris)
+}
+
 fn start_icon_worker(
     queue: IconQueue,
     results: Arc<Mutex<HashMap<String, Option<(Vec<u8>, u32, u32)>>>>,
@@ -1817,36 +1942,41 @@ fn start_icon_worker(
     let hwnd_bits = hwnd.0 as isize;
     std::thread::spawn(move || {
         loop {
-            let job = {
+            let jobs: Vec<(String, Option<String>, u32)> = {
                 let (lock, cvar) = &*queue;
                 let mut q = lock.lock().unwrap();
                 while q.is_empty() {
                     q = cvar.wait(q).unwrap();
                 }
-                q.pop_front().unwrap()
+                q.drain(..).take(32).collect()
             };
-            let (path, data_uri, target_px) = job;
-            let extracted = if let Some(ref uri) = data_uri {
-                xon_core::icons::decode_png_data_uri(uri).or_else(|| {
-                    xon_core::icons::extract_icon_rgba(&path, target_px)
-                })
-            } else {
-                xon_core::icons::extract_icon_rgba(&path, target_px)
-            };
-            // Persist freshly extracted icons to icon-cache.json for next cold start.
-            if data_uri.is_none() {
-                if let Some((rgba, w, h)) = &extracted {
-                    if let Ok(png_uri) = xon_core::icons::encode_png_data_uri(rgba, *w, *h) {
-                        let mut map = HashMap::new();
-                        map.insert(path.clone(), Some(png_uri));
-                        cache.remember(&map);
-                        cache.flush();
+            if jobs.is_empty() {
+                continue;
+            }
+            let mut batch_results: HashMap<String, Option<(Vec<u8>, u32, u32)>> = HashMap::new();
+            let mut need_extract: Vec<(String, u32)> = Vec::new();
+            for (path, data_uri, target_px) in jobs {
+                if let Some(uri) = data_uri.as_deref() {
+                    if let Some(pixels) = xon_core::icons::decode_png_data_uri(uri) {
+                        batch_results.insert(path, Some(pixels));
+                        continue;
                     }
                 }
+                need_extract.push((path, target_px));
+            }
+            if !need_extract.is_empty() {
+                let (extracted, fresh_uris) = extract_icons_batch_isolated(&need_extract);
+                if !fresh_uris.is_empty() {
+                    cache.remember(&fresh_uris);
+                    cache.flush_force();
+                }
+                batch_results.extend(extracted);
             }
             {
                 let mut m = results.lock().unwrap();
-                m.insert(path, extracted);
+                for (k, v) in batch_results {
+                    m.insert(k, v);
+                }
             }
             unsafe {
                 let h = HWND(hwnd_bits as *mut c_void);
@@ -1917,6 +2047,14 @@ fn main() {
         if arg == "--store-enum-helper" {
             if let Some(out) = std::env::args_os().nth(2) {
                 run_store_enum_helper(std::path::Path::new(&out));
+            }
+            std::process::exit(1);
+        }
+        if arg == "--icon-extract-helper" {
+            let in_p = std::env::args_os().nth(2);
+            let out_p = std::env::args_os().nth(3);
+            if let (Some(i), Some(o)) = (in_p, out_p) {
+                run_icon_extract_helper(std::path::Path::new(&i), std::path::Path::new(&o));
             }
             std::process::exit(1);
         }

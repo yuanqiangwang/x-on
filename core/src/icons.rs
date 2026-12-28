@@ -37,13 +37,21 @@ pub fn icon_data_uri(path: &str) -> Result<Option<String>, String> {
     }
 }
 
-/// High-DPI crisp icon extraction for native D2D rendering: returns top-down RGBA pixels
-/// sized near `target_px` (uses `SHDefExtractIconW` for files, PIDL icon for store apps).
+/// High-DPI crisp icon extraction: returns top-down straight RGBA pixels at exact `target_px`
+/// physical pixels so the renderer can draw 1:1 without GDI `AlphaBlend` stretch blur.
+/// Uses `IShellItemImageFactory::GetImage` (`SIIGBF_ICONONLY`, no shortcut arrow overlay or white
+/// backing square) and falls back to `SHDefExtractIconW`/`SHGetFileInfoW` drawn into exact-size DIB.
 pub fn extract_icon_rgba(path: &str, target_px: u32) -> Option<(Vec<u8>, u32, u32)> {
+    let target_px = target_px.max(16);
+    let _com = crate::store::ComGuard::apartment();
     unsafe {
         if crate::store::is_store_launch_path(path) {
             let hicon = crate::store::hicon_for_aumid(crate::store::strip_launch_prefix(path))?;
-            return rgba_dims(hicon_to_rgba(hicon).ok().flatten());
+            return hicon_to_rgba_sized(hicon, target_px);
+        }
+
+        if let Some(v) = getimage_icon_rgba(path, target_px) {
+            return Some(v);
         }
 
         use windows::core::PCWSTR;
@@ -64,22 +72,22 @@ pub fn extract_icon_rgba(path: &str, target_px: u32) -> Option<(Vec<u8>, u32, u3
             0,
             Some(&mut hlarge),
             Some(&mut hsmall),
-            target_px.max(16),
+            target_px,
         );
         if hr.is_ok() {
             let chosen = if !hlarge.0.is_null() { hlarge } else { hsmall };
             let other = if !hlarge.0.is_null() { hsmall } else { hlarge };
             if !chosen.0.is_null() {
-                let res = hicon_to_rgba(chosen);
+                let res = hicon_to_rgba_sized(chosen, target_px);
                 if !other.0.is_null() {
                     let _ = DestroyIcon(other);
                 }
-                if let Some(pixels) = rgba_dims(res.ok().flatten()) {
+                if let Some(pixels) = res {
                     return Some(pixels);
                 }
             } else if !other.0.is_null() {
-                let res = hicon_to_rgba(other);
-                if let Some(pixels) = rgba_dims(res.ok().flatten()) {
+                let res = hicon_to_rgba_sized(other, target_px);
+                if let Some(pixels) = res {
                     return Some(pixels);
                 }
             }
@@ -91,18 +99,144 @@ pub fn extract_icon_rgba(path: &str, target_px: u32) -> Option<(Vec<u8>, u32, u3
             FILE_ATTRIBUTE_NORMAL,
             Some(&mut info as *mut SHFILEINFOW),
             std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_FLAGS(0x110),
+            SHGFI_FLAGS(0x100), // SHGFI_ICON | SHGFI_LARGEICON (real file lookup, not USEFILEATTRIBUTES)
         );
         if ok == 0 || info.hIcon.0.is_null() {
             return None;
         }
-        rgba_dims(hicon_to_rgba(info.hIcon).ok().flatten())
+        hicon_to_rgba_sized(info.hIcon, target_px)
     }
 }
 
-fn rgba_dims(v: Option<(Vec<u8>, usize, usize)>) -> Option<(Vec<u8>, u32, u32)> {
-    let (rgba, w, h) = v?;
-    Some((rgba, w as u32, h as u32))
+/// Extract an icon-only bitmap of exact pixel size via IShellItemImageFactory (high-quality
+/// resampling done inside the shell from the source icon group).
+fn getimage_icon_rgba(path: &str, target_px: u32) -> Option<(Vec<u8>, u32, u32)> {
+    use windows::core::{Interface, PCWSTR};
+    use windows::Win32::Foundation::{SIZE, HWND};
+    use windows::Win32::Graphics::Gdi::{
+        DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
+    };
+    use windows::Win32::System::Com::IBindCtx;
+    use windows::Win32::UI::Shell::{IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY};
+
+    unsafe {
+        let wide: Vec<u16> = std::ffi::OsStr::new(path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let item: IShellItem =
+            SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), Option::<&IBindCtx>::None).ok()?;
+        let factory: IShellItemImageFactory = item.cast().ok()?;
+        let sz = target_px as i32;
+        let hbmp = factory.GetImage(SIZE { cx: sz, cy: sz }, SIIGBF_ICONONLY).ok()?;
+
+        let mut bm: BITMAP = std::mem::zeroed();
+        if GetObjectW(HGDIOBJ(hbmp.0), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut BITMAP as *mut std::ffi::c_void)) == 0 {
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            return None;
+        }
+        let w = bm.bmWidth.max(1) as u32;
+        let h = bm.bmHeight.max(1) as u32;
+        let hdc = GetDC(Some(HWND(std::ptr::null_mut())));
+        let mut bi: BITMAPINFO = std::mem::zeroed();
+        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = w as i32;
+        bi.bmiHeader.biHeight = -(h as i32); // top-down
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB.0;
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let got = GetDIBits(hdc, hbmp, 0, h, Some(buf.as_mut_ptr() as *mut std::ffi::c_void), &mut bi, DIB_RGB_COLORS);
+        let _ = ReleaseDC(Some(HWND(std::ptr::null_mut())), hdc);
+        let _ = DeleteObject(HGDIOBJ(hbmp.0));
+        if got == 0 {
+            return None;
+        }
+        let rgba = bgra_premul_to_rgba(&buf, w as usize * h as usize);
+        Some((rgba, w, h))
+    }
+}
+
+/// Convert premultiplied BGRA bytes to straight RGBA, handling icons that report alpha=0.
+fn bgra_premul_to_rgba(buf: &[u8], npix: usize) -> Vec<u8> {
+    let mut rgba = vec![0u8; npix * 4];
+    let mut nonzero_alpha = 0usize;
+    for (i, px) in buf.chunks_exact(4).enumerate() {
+        rgba[i * 4] = px[2];
+        rgba[i * 4 + 1] = px[1];
+        rgba[i * 4 + 2] = px[0];
+        rgba[i * 4 + 3] = px[3];
+        if px[3] > 0 {
+            nonzero_alpha += 1;
+        }
+    }
+    if nonzero_alpha * 20 < npix.max(1) {
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = if px[0] != 0 || px[1] != 0 || px[2] != 0 { 255 } else { 0 };
+        }
+    } else {
+        for px in rgba.chunks_exact_mut(4) {
+            let a = px[3] as u32;
+            if a > 0 && a < 255 {
+                for c in 0..3 {
+                    px[c] = ((px[c] as u32 * 255 + a / 2) / a).min(255) as u8;
+                }
+            }
+        }
+    }
+    rgba
+}
+
+/// Render an HICON into an exact-size 32bpp top-down DIB via DrawIconEx (destroys `hicon`).
+fn hicon_to_rgba_sized(hicon: HICON, target_px: u32) -> Option<(Vec<u8>, u32, u32)> {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+        SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL};
+
+    unsafe {
+        if hicon.0.is_null() {
+            return None;
+        }
+        let size_px = target_px as i32;
+        let screen = GetDC(Some(HWND(std::ptr::null_mut())));
+        let mdc = CreateCompatibleDC(Some(screen));
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = size_px;
+        bmi.bmiHeader.biHeight = -size_px;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB.0;
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let hbmp = CreateDIBSection(Some(mdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
+        let Ok(hbmp) = hbmp else {
+            let _ = DeleteDC(mdc);
+            let _ = ReleaseDC(Some(HWND(std::ptr::null_mut())), screen);
+            let _ = DestroyIcon(hicon);
+            return None;
+        };
+        let old = SelectObject(mdc, HGDIOBJ(hbmp.0));
+        // Clear DIB to transparent (all zeros) before drawing.
+        std::ptr::write_bytes(bits as *mut u8, 0, (target_px * target_px * 4) as usize);
+        let drawn = DrawIconEx(mdc, 0, 0, hicon, size_px, size_px, 0, None, DI_NORMAL).is_ok();
+        SelectObject(mdc, old);
+        let _ = DeleteDC(mdc);
+        let _ = ReleaseDC(Some(HWND(std::ptr::null_mut())), screen);
+        let _ = DestroyIcon(hicon);
+        if !drawn || bits.is_null() {
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            return None;
+        }
+        let raw = std::slice::from_raw_parts(bits as *const u8, (target_px * target_px * 4) as usize);
+        let rgba = bgra_premul_to_rgba(raw, (target_px * target_px) as usize);
+        let _ = DeleteObject(HGDIOBJ(hbmp.0));
+        Some((rgba, target_px, target_px))
+    }
 }
 
 /// Decode a `data:image/png;base64,...` URI into top-down RGBA pixels (`w`, `h`).

@@ -32,6 +32,12 @@ struct FileFormat {
     entries: HashMap<String, Entry>,
 }
 
+#[derive(Serialize)]
+struct FileFormatRef<'a> {
+    version: u32,
+    entries: &'a HashMap<String, Entry>,
+}
+
 #[derive(Default)]
 struct Disk {
     entries: HashMap<String, Entry>,
@@ -144,9 +150,9 @@ impl IconCache {
                     return;
                 }
             }
-            let Ok(text) = serde_json::to_string(&FileFormat {
+            let Ok(text) = serde_json::to_string(&FileFormatRef {
                 version: FORMAT_VERSION,
-                entries: disk.entries.clone(),
+                entries: &disk.entries,
             }) else {
                 return;
             };
@@ -164,9 +170,9 @@ impl IconCache {
             if !disk.dirty {
                 return;
             }
-            let Ok(text) = serde_json::to_string(&FileFormat {
+            let Ok(text) = serde_json::to_string(&FileFormatRef {
                 version: FORMAT_VERSION,
-                entries: disk.entries.clone(),
+                entries: &disk.entries,
             }) else {
                 return;
             };

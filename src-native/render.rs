@@ -489,11 +489,11 @@ impl Renderer {
         path: &str,
         icons: &HashMap<String, (Vec<u8>, u32, u32)>,
     ) -> Option<(HBITMAP, i32, i32)> {
-        let key = format!("icon:{path}");
+        let (rgba, w, h) = icons.get(path)?;
+        let key = format!("icon:{path}:{w}x{h}");
         if let Some(v) = self.bitmaps.get(&key) {
             return Some(*v);
         }
-        let (rgba, w, h) = icons.get(path)?;
         if *w == 0 || *h == 0 {
             return None;
         }
