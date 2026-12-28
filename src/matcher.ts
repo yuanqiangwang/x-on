@@ -117,6 +117,18 @@ function passesSubseqGate(q: string, key: string): boolean {
   return q.length >= MIN_SUBSEQ_LEN && q.length >= key.length * MIN_SUBSEQ_COVERAGE;
 }
 
+// 输入降噪：NFKC 折全角字母数字/空格为半角，去掉 Unicode 标点与符号（P* / S*，
+// 覆盖中英文标点、Emoji 等误触字符）。只在原始查询零结果时作为回退使用——
+// 真名带符号的应用（C++）仍由原始查询精确命中，不被降噪改写。
+function denoiseQuery(t: string): string {
+  return t
+    .normalize("NFKC")
+    .replace(/[\p{P}\p{S}]/gu, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
 // ---------------------------------------------------------------------------
 // frecency 权重（ADR 0002）：分桶衰减 × log2(次数)。
 // 用分桶而不是连续指数衰减，是为了让权重大小可读、可手改，且不受系统时钟回拨影响。
@@ -200,10 +212,22 @@ export class AppMatcher {
     );
   }
 
-  /** 排序返回。空/全空白查询返回全部（原顺序）；无匹配返回 []。 */
+  /**
+   * 排序返回。空/全空白查询返回全部（原顺序）；无匹配返回 []。
+   * 原始查询零结果时，回退到降噪查询（去标点/符号、全角折半角）再打一次分；
+   * 纯噪声查询（降噪后为空）自然落到 []。
+   */
   search(query: string): AppInfo[] {
     const t = query.trim().toLowerCase();
     if (!t) return this.apps;
+    const raw = this.rankMatches(t);
+    if (raw.length) return raw;
+    const clean = denoiseQuery(t);
+    return clean && clean !== t ? this.rankMatches(clean) : [];
+  }
+
+  /** 对一条已规范化的小写查询打分并按既定排序键排序。 */
+  private rankMatches(t: string): AppInfo[] {
     const q = queryKeys(t, this.syllabize);
 
     const literal: Scored[] = [];
@@ -281,10 +305,19 @@ export class AppMatcher {
     if (words && prefixOrExact(words, t)) return { tier: 4, len: words.length, literal: false };
     if (init && prefixOrExact(init, q.init)) return { tier: 5, len: init.length, literal: false };
 
+    // tier 6 子串层：name / full 字面包含，外加 init 里的连续段（"zbj" 命中「哔哩哔哩
+    // 直播姬」的 init "blblzbj"）。连续命中本身就是子串信号，归在子串层而非子序列层；
+    // init 是压缩串，单字母会在几乎全屏命中，故要求 q.init 长度 ≥ 2（不加覆盖率门槛，
+    // 连续命中不该被长名稀释）。
     const inName = name.includes(t);
     const inFull = full.includes(t);
-    if (inName || inFull) {
-      const len = Math.min(inName ? name.length : Infinity, inFull ? full.length : Infinity);
+    const inInit = q.init.length >= 2 && init.includes(q.init);
+    if (inName || inFull || inInit) {
+      const len = Math.min(
+        inName ? name.length : Infinity,
+        inFull ? full.length : Infinity,
+        inInit ? init.length : Infinity,
+      );
       return { tier: 6, len, literal: inName };
     }
 

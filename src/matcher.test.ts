@@ -52,6 +52,42 @@ test("tier 7 覆盖率门槛：低覆盖三字母拒绝，高覆盖通过", () =
   assert.deepEqual(names(high, "ace"), ["abcdef"]); // 3/6 = 50%
 });
 
+test("tier 6 init 连续子串压过 tier 7 离散子序列：zbj 先出哔哩哔哩直播姬", () => {
+  const m = new AppMatcher();
+  m.index([app("注册表编辑器"), app("哔哩哔哩直播姬")]);
+  // 哔哩哔哩直播姬 init "blblzbj" 连续含 zbj（tier 6）；注册表编辑器 init "zcbbjq"
+  // 只是离散子序列（tier 7），即便其 len 更短也不能排在前面。
+  assert.deepEqual(names(m, "zbj"), ["哔哩哔哩直播姬", "注册表编辑器"]);
+});
+
+test("tier 6 init 连续子串最短 2 字符：zb 命中直播姬但不误伤注册表编辑器", () => {
+  const m = new AppMatcher();
+  m.index([app("注册表编辑器"), app("哔哩哔哩直播姬")]);
+  assert.deepEqual(names(m, "zb"), ["哔哩哔哩直播姬"]);
+});
+
+test("输入降噪：误触标点回退命中，原始查询有结果时不混入降噪结果", () => {
+  const m = new AppMatcher();
+  m.index([app("微信"), app("C++"), app("Chrome")]);
+  assert.deepEqual(names(m, "微信，"), ["微信"]);
+  assert.deepEqual(names(m, "微，信"), ["微信"]);
+  // 原始查询 "c++" 已有结果 → 不回退到降噪后的 "c"（否则 Chrome 等同前缀条目会混进来）。
+  assert.deepEqual(names(m, "c++"), ["C++"]);
+});
+
+test("输入降噪：全角字母数字折半角", () => {
+  const m = new AppMatcher();
+  m.index([app("WeChat")]);
+  assert.deepEqual(names(m, "ｗｅｃｈａｔ"), ["WeChat"]);
+});
+
+test("输入降噪：纯标点查询保持无结果", () => {
+  const m = new AppMatcher();
+  m.index([app("微信")]);
+  assert.deepEqual(names(m, "，"), []);
+  assert.deepEqual(names(m, "。"), []);
+});
+
 test("tier 7 覆盖率分母用去空白键", () => {
   // 去空白后键长 6（50% 通过）；含空格原长 11 会是 27%，被门槛拒掉。
   const m = new AppMatcher();
