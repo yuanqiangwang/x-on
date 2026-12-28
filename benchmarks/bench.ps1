@@ -90,6 +90,15 @@ namespace XonBench {
 
         [DllImport("user32.dll")]
         public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr LoadKeyboardLayoutW(string pwszKLID, uint Flags);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetKeyboardLayout(uint idThread);
+
+        [DllImport("user32.dll")]
+        public static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
     }
 }
 '@
@@ -99,6 +108,24 @@ $KEYEVENTF_KEYUP = 0x0002
 $VK_MENU         = 0x12   # Alt
 $VK_SPACE        = 0x20
 $VK_ESCAPE       = 0x1B
+
+function Ensure-EnglishLayout {
+    # Pure-TSF TIP IMEs (e.g. Weasel on 0x0804) turn typed letters into IME composition
+    # instead of launcher queries, so candidate-window popups pollute typing latency
+    # and load IME modules into the process before idle memory is sampled.
+    # Switch the target window thread to the US keyboard layout (00000409).
+    $h = Get-XonHwnd
+    if (-not $h) { return }
+    $procIdOut = [uint32]0
+    $tid = [XonBench.Native]::GetWindowThreadProcessId($h, [ref]$procIdOut)
+    for ($i = 0; $i -lt 5; $i++) {
+        $hkl = [XonBench.Native]::LoadKeyboardLayoutW('00000409', 0x81) # KLF_ACTIVATE | KLF_NOTELLSHELL
+        [void][XonBench.Native]::PostMessageW($h, 0x0050, [IntPtr]1, $hkl) # WM_INPUTLANGCHANGEREQUEST
+        Start-Sleep -Milliseconds 120
+        $cur = [XonBench.Native]::GetKeyboardLayout($tid).ToInt64()
+        if (($cur -band 0xFFFF) -eq 0x0409) { return }
+    }
+}
 
 function Send-Vk([byte]$vk) {
     [XonBench.Native]::keybd_event($vk, 0, 0, [IntPtr]::Zero)
@@ -318,29 +345,33 @@ if (-not $hwnd) {
 }
 
 # --------------------------------------------------------------------------
-# Cold start -> usable (opt-in: it kills the running instance)
+# Cold start -> visible (opt-in: restarts only this target binary's instances)
 # --------------------------------------------------------------------------
 $coldMs = $null
 if ($ColdStart) {
     if (-not $ExePath) { Write-Host "  -ColdStart needs -ExePath; skipping." -ForegroundColor Yellow }
     else {
-        Get-Process -Name $procName -ErrorAction SilentlyContinue | Stop-Process -Force
+        $targetFull = (Resolve-Path $ExePath).Path
+        Get-CimInstance Win32_Process -Filter "Name='$procName.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.ExecutablePath -eq $targetFull } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
         Start-Sleep -Milliseconds 800
         Write-Host "  cold start ... " -NoNewline
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $script:xonProc = Start-Process -FilePath $ExePath -PassThru
+        $script:xonProc = Start-Process -FilePath $targetFull -PassThru
+        $summoned = $false
         while ($sw.Elapsed.TotalMilliseconds -lt 20000) {
             $h = Get-XonHwnd
             if ($h) {
-                Send-Summon
-                if ((Wait-Until { Test-Visible $h } 400) -ne $null) { break }
+                if (Test-Visible $h) { break }
+                if (-not $summoned) { Send-Summon; $summoned = $true }
             }
-            Start-Sleep -Milliseconds 25
+            Start-Sleep -Milliseconds 5
         }
         $coldMs = $sw.Elapsed.TotalMilliseconds
         $hwnd = Get-XonHwnd
-        Write-Host ("{0} ms" -f $coldMs.ToString("F0"))
-        if (-not $hwnd) { throw "Cold start never produced a window." }
+        Write-Host ("{0} ms" -f $coldMs.ToString("F1"))
+        if (-not $hwnd -or -not (Test-Visible $hwnd)) { throw "Cold start never produced a visible window." }
     }
 }
 
@@ -399,6 +430,7 @@ for ($i = 0; $i -lt $TypingRuns; $i++) {
     # show. Waiting only for the foreground test returns too early and the
     # character gets dropped — which looks identical to "no results". Empirically
     # the focus can land 200-500ms after show on a busy machine, so wait generously.
+    Ensure-EnglishLayout
     Start-Sleep -Milliseconds 600
 
     $base = Get-WindowHeight $hwnd
@@ -568,7 +600,7 @@ $rows = [ordered]@{
     "Hotkey -> window visible (p95)" = if ($hs) { "{0:N1} ms" -f $hs.p95 } else { "n/a" }
     "Keystroke -> results (p50)"     = if ($ts) { "{0:N1} ms" -f $ts.median } else { "n/a" }
     "Keystroke -> results (p95)"     = if ($ts) { "{0:N1} ms" -f $ts.p95 } else { "n/a" }
-    "Cold start -> usable"           = if ($coldMs) { "{0:N0} ms" -f $coldMs } else { "n/a" }
+    "Cold start -> usable"           = if ($coldMs -ne $null) { "{0:N1} ms" -f $coldMs } else { "n/a" }
     "Memory, idle (private)"         = if ($memPrivateMb) { "{0:N1} MB" -f $memPrivateMb } else { "n/a" }
     "Memory, idle (working set)"     = if ($memMb) { "{0:N1} MB" -f $memMb } else { "n/a" }
     "CPU while idle"                 = if ($idleCpuPct -ne $null) { "{0:N2} %" -f $idleCpuPct } else { "n/a" }

@@ -17,9 +17,9 @@ the procedure is reproducible and comparable across runs.
 
 | Metric | How | What it does *not* capture |
 | --- | --- | --- |
-| **Hotkey → window visible** | Synthetic `Alt+Space` via `keybd_event`, then busy-poll `IsWindowVisible` until the window reports visible. Median/p95 over N runs. | The gap between "window reports visible" and "first frame composited on screen" (`ShowWindow` flips visibility before DWM finishes compositing). |
-| **Keystroke → results** | Summon, wait for foreground, send one character, poll `GetWindowRect` until the window grows by ≥ 20 px (one result row height). | Final DWM pixel flush. Growth is the proxy for rows rendered and window resized. |
-| **Cold start → usable** | Kill the benchmark instance, launch it, then press the accelerator until a window answers. Opt-in via `-ColdStart`. | Warm file-cache effects between consecutive launches. |
+| **Hotkey → window visible** | Synthetic `Alt+Space` via `keybd_event` (or `Alt+<key>` via `-HotkeyKey F12`), then busy-poll `IsWindowVisible` until the window reports visible. Median/p95 over N runs. | The gap between "window reports visible" and "first frame composited on screen" (`ShowWindow` flips visibility before DWM finishes compositing). |
+| **Keystroke → results** | Switch the target window thread to the US keyboard layout (`00000409`), summon, wait for foreground, send one character (`-TypingChar`, default `c`), poll `GetWindowRect` until the window grows by ≥ 20 px (one result row height). | IME composition / candidate-window time (deliberately excluded by switching to US layout) and final DWM pixel flush. Growth is the proxy for rows rendered and window resized. |
+| **Cold start → usable** | Stop only processes whose executable path equals the target `ExePath`, launch it, then press the accelerator if hidden until the window reports visible. Opt-in via `-ColdStart`. | Warm file-cache effects between consecutive launches, and lazy background index build (index finishes asynchronously in a worker). |
 | **Memory, idle (private)** | `PrivateMemorySize64` of the benchmark `xon` process after settle with the window hidden. Committed private bytes; **not** double-counted shared pages. | Pages shared with other applications and pages the OS already trimmed from the working set. |
 | **Memory, idle (working set)** | `WorkingSet64` of the process. | Physical pages shared with other processes; useful as an upper bound, not the headline figure. |
 | **CPU while idle** | Process `CPU` delta over the sampling window divided by wall time (percent of one core). | Event-source wakeups not spent in user/kernel CPU accounting. |
@@ -56,15 +56,17 @@ Without `-ExePath`, the script looks for `target/release/xon.exe` then `target/d
 ### Prerequisites
 
 1. **A release build** (`cargo build --release`).
-2. **Hotkey match:** synthetic summon is `Alt+Space`. If your `settings.json`
-   uses another `accelerator`, point the run at an isolated config with
-   `Alt+Space` via `XON_CONFIG_DIR` (and `-WindowTitle` matching that config),
-   or temporarily switch the accelerator.
+2. **Hotkey match:** default synthetic summon is `Alt+Space`; pass `-HotkeyKey F12`
+   for `Alt+F12` (also supports `F9`–`F11` and letters). If your `settings.json`
+   uses a non-`Alt+Space` `accelerator` that you cannot pass via `-HotkeyKey`, point
+   the run at an isolated config via `XON_CONFIG_DIR` and `-WindowTitle`. To avoid
+   colliding with another running `xon` instance during tests, set `XON_TEST_HOOKS=1`
+   and `XON_MUTEX_NAME=Local\your.unique.name` in the environment.
 3. **Same integrity level.** If `xon` runs elevated and the terminal does not,
    UIPI silently drops synthetic keystrokes and runs time out. Run non-elevated.
 4. **A quiet machine.** No builds running; do not touch keyboard or mouse during
-   a run. `-ColdStart` kills processes named like the target executable, so make
-   sure only the benchmark copy is running under that name.
+   a run. `-ColdStart` only stops processes whose executable path matches `-ExePath`
+   exactly, so other installations with the same file name are left untouched.
 5. **PowerShell 7+** (`pwsh`). Windows PowerShell 5.1 is untested.
 
 ### Troubleshooting

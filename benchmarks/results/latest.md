@@ -1,4 +1,4 @@
-# xon benchmark — 2026-12-28 19:04
+# xon benchmark — 2026-12-28 20:11
 
 ## Environment
 
@@ -12,27 +12,27 @@
 
 | Metric | xon 0.10.0 |
 | --- | --- |
-| Hotkey -> window visible (p50) | 10.5 ms |
-| Hotkey -> window visible (p95) | 17.3 ms |
-| Keystroke -> results (p50) | 6.5 ms |
-| Keystroke -> results (p95) | 29.7 ms |
-| Cold start -> usable | n/a |
-| Memory, idle (private) | 8.7 MB |
-| Memory, idle (working set) | 30.3 MB |
+| Hotkey -> window visible (p50) | 7.6 ms |
+| Hotkey -> window visible (p95) | 11.2 ms |
+| Keystroke -> results (p50) | 4.8 ms |
+| Keystroke -> results (p95) | 6.9 ms |
+| Cold start -> usable | 146.5 ms |
+| Memory, idle (private) | 9.1 MB |
+| Memory, idle (working set) | 32.5 MB |
 | CPU while idle | 0.00 % |
 | Executable size | 2.74 MB |
 
 ## Raw samples
 
-- hotkey (ms, sorted): 7.3, 7.9, 8.5, 8.8, 9.0, 9.0, 9.2, 9.4, 9.7, 9.9, 10.2, 10.5, 10.5, 11.0, 11.6, 12.0, 12.0, 12.0, 12.5, 13.4, 13.6, 14.3, 15.6, 17.3, 17.6
-  - min 7.3 / mean 11.3 / max 17.6
-- typing (ms, sorted): 4.2, 5.2, 5.9, 6.1, 6.2, 6.2, 6.3, 6.5, 6.7, 6.7, 6.9, 7.3, 8.6, 11.0, 29.7
-  - min 4.2 / mean 8.2 / max 29.7
+- hotkey (ms, sorted): 6.3, 6.5, 6.5, 6.6, 7.0, 7.2, 7.2, 7.3, 7.3, 7.4, 7.5, 7.6, 7.6, 7.7, 7.7, 7.9, 8.0, 8.6, 8.8, 8.9, 9.0, 9.4, 10.7, 11.2, 13.1
+  - min 6.3 / mean 8.1 / max 13.1
+- typing (ms, sorted): 3.1, 3.3, 3.4, 4.3, 4.4, 4.5, 4.8, 4.8, 4.8, 4.8, 4.9, 5.0, 5.4, 6.0, 6.9
+  - min 3.1 / mean 4.7 / max 6.9
 - process group: 1 process(es) — native single-process launcher
 
 ## Process breakdown at idle
 
-  - xon (pid 48908): private 8.7 MB, working set 30.3 MB
+  - xon (pid 32932): private 9.1 MB, working set 32.5 MB
 - executable measured: xon.exe (single native binary, no bundled runtime)
 
 Reproduce with: pwsh -File benchmarks/bench.ps1
