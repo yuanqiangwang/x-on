@@ -1,73 +1,48 @@
-//! Pure GDI custom renderer aligned with the Tauri version's CSS geometry.
+//! Native renderer aligned with the Tauri version's CSS geometry and tokens.
 //!
-//! Uses an offscreen 32-bit DIB for double buffering, ClearType `HFONT` text, and
-//! `AlphaBlend` (msimg32) for premultiplied icon and pre-rendered color-emoji bitmaps.
-//! Avoiding Direct2D's internal software glyph/surface pools saves ~4 MB of private
-//! commit for an always-on launcher that is hidden most of the time.
+//! Draws GDI shapes/icons into a DirectWrite GDI-compatible bitmap render target and
+//! renders text through DirectWrite (Natural grayscale antialiasing via
+//! `IDWriteBitmapRenderTarget` + `IDWriteRenderingParams`).
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, RECT, SIZE};
+use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::DirectWrite::IDWriteBitmapRenderTarget;
 use windows::Win32::Graphics::Gdi::{
-    AlphaBlend, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawTextExW, Ellipse, ExtTextOutW, FillRect, GetStockObject,
-    GetTextExtentExPointW, GetTextExtentPoint32W, GradientFill, LineTo, MoveToEx, RoundRect,
-    SelectObject, SetBkMode, SetStretchBltMode, SetTextAlign, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
-    BI_RGB, BITMAPINFO, BLENDFUNCTION, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
-    DT_VCENTER, ETO_CLIPPED, FONT_CHARSET, FW_BOLD, FW_NORMAL, GRADIENT_FILL_RECT_H, GRADIENT_RECT,
-    HBITMAP, HBRUSH, HDC, HGDIOBJ, HFONT, HPEN, HALFTONE, NULL_BRUSH, NULL_PEN, OUT_DEFAULT_PRECIS,
-    PS_SOLID, SRCCOPY, TA_BASELINE, TEXT_ALIGN_OPTIONS, TRANSPARENT, TRIVERTEX,
+    AlphaBlend, BitBlt, CreateCompatibleDC, CreateDIBSection, CreatePen, CreateSolidBrush,
+    DeleteDC, DeleteObject, Ellipse, FillRect, GetStockObject, GradientFill, LineTo, MoveToEx, RoundRect,
+    SelectObject, SetBkMode, SetStretchBltMode, AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO,
+    BLENDFUNCTION, DIB_RGB_COLORS, GRADIENT_FILL_RECT_H, GRADIENT_RECT, HBITMAP, HBRUSH, HDC, HGDIOBJ,
+    HPEN, HALFTONE, NULL_BRUSH, NULL_PEN, PS_SOLID, SRCCOPY, TRANSPARENT, TRIVERTEX,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 use crate::edit::{floor_boundary, EditBuffer};
+use crate::text::{FontId, HAlign, TextSystem};
 use xon_core::layout::{
     footer_text_y, px, row_rect, ICON_SLOT_DIP, INPUT_RIGHT, INPUT_X, LIST_TOP, ROW_H, WIN_W,
 };
 use xon_core::theme::ResolvedColors;
 use xon_core::view::{AvatarSpec, FooterView, ViewRow};
 
-struct Fonts {
-    input: HFONT,
-    name: HFONT,
-    sub: HFONT,
-    idx: HFONT,
-    footer: HFONT,
-    footer_key: HFONT,
-    emoji_text: HFONT,
-    letter: HFONT,
-}
-
-impl Drop for Fonts {
-    fn drop(&mut self) {
-        unsafe {
-            for h in [
-                self.input, self.name, self.sub, self.idx, self.footer, self.footer_key,
-                self.emoji_text, self.letter,
-            ] {
-                if !h.0.is_null() {
-                    let _ = DeleteObject(HGDIOBJ(h.0));
-                }
-            }
-        }
-    }
+/// Optional selection-transition state: the previously selected row fading out while
+/// the current selection fades in. `progress` is eased 0..=1.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SelectionAnim {
+    pub from: Option<usize>,
+    pub progress: f32,
 }
 
 pub struct Renderer {
-    fonts: Fonts,
+    text: TextSystem,
     font_name: String,
     colors: ResolvedColors,
     dpi: f32,
     pub scroll_x: f32,
-    scratch_dc: HDC,
     bmp_dc: HDC,
-    buf_dc: HDC,
-    buf_bmp: HBITMAP,
-    placeholder_bmp: HBITMAP,
+    target: Option<IDWriteBitmapRenderTarget>,
     buf_w: i32,
     buf_h: i32,
     bitmaps: HashMap<String, (HBITMAP, i32, i32)>,
@@ -78,66 +53,21 @@ impl Drop for Renderer {
         unsafe {
             self.release_buffer();
             self.clear_bitmaps();
-            for dc in [self.buf_dc, self.scratch_dc, self.bmp_dc] {
-                if !dc.0.is_null() {
-                    let _ = DeleteDC(dc);
-                }
-            }
-            if !self.placeholder_bmp.0.is_null() {
-                let _ = DeleteObject(HGDIOBJ(self.placeholder_bmp.0));
+            if !self.bmp_dc.0.is_null() {
+                let _ = DeleteDC(self.bmp_dc);
             }
         }
     }
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().collect()
-}
-
-fn make_font(family: &str, size_dip: f32, bold: bool, dpi: f32, charset: FONT_CHARSET) -> HFONT {
-    let h = -(size_dip * dpi / 96.0).round().max(1.0) as i32;
-    let face = wide(family);
-    unsafe {
-        CreateFontW(
-            h,
-            0,
-            0,
-            0,
-            if bold { FW_BOLD.0 as i32 } else { FW_NORMAL.0 as i32 },
-            0,
-            0,
-            0,
-            charset,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            0,
-            PCWSTR(face.as_ptr()),
-        )
-    }
-}
-
-fn build_fonts(family: &str, dpi: f32) -> Fonts {
-    Fonts {
-        input: make_font(family, 18.0, false, dpi, DEFAULT_CHARSET),
-        name: make_font(family, 14.0, false, dpi, DEFAULT_CHARSET),
-        sub: make_font(family, 12.0, false, dpi, DEFAULT_CHARSET),
-        idx: make_font(family, 12.0, false, dpi, DEFAULT_CHARSET),
-        footer: make_font(family, 12.0, false, dpi, DEFAULT_CHARSET),
-        footer_key: make_font("Segoe UI Symbol", 12.0, false, dpi, DEFAULT_CHARSET),
-        emoji_text: make_font("Segoe UI Emoji", 20.0, false, dpi, DEFAULT_CHARSET),
-        letter: make_font(family, 13.0, true, dpi, DEFAULT_CHARSET),
-    }
-}
-
 /// Alpha-blend a theme color (`0..1` channels + alpha) over an opaque background.
-fn blend_rgb(c: [f32; 4], bg: [f32; 4]) -> (u8, u8, u8) {
+pub(crate) fn blend_rgb(c: [f32; 4], bg: [f32; 4]) -> (u8, u8, u8) {
     let a = c[3].clamp(0.0, 1.0);
     let ch = |f: f32, b: f32| ((f * a + b * (1.0 - a)).clamp(0.0, 1.0) * 255.0).round() as u8;
     (ch(c[0], bg[0]), ch(c[1], bg[1]), ch(c[2], bg[2]))
 }
 
-fn to_colorref(rgb: (u8, u8, u8)) -> COLORREF {
+pub(crate) fn to_colorref(rgb: (u8, u8, u8)) -> COLORREF {
     COLORREF(rgb.0 as u32 | ((rgb.1 as u32) << 8) | ((rgb.2 as u32) << 16))
 }
 
@@ -145,32 +75,34 @@ fn colorref_for(c: [f32; 4], bg: [f32; 4]) -> COLORREF {
     to_colorref(blend_rgb(c, bg))
 }
 
-fn blend_over_u8(c: [f32; 4], bg: (u8, u8, u8)) -> (u8, u8, u8) {
+pub(crate) fn blend_over_u8(c: [f32; 4], bg: (u8, u8, u8)) -> (u8, u8, u8) {
     let a = c[3].clamp(0.0, 1.0);
     let ch = |f: f32, b: u8| ((f * a * 255.0) + (b as f32) * (1.0 - a)).clamp(0.0, 255.0).round() as u8;
     (ch(c[0], bg.0), ch(c[1], bg.1), ch(c[2], bg.2))
+}
+
+fn lerp_color(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+        a[3] + (b[3] - a[3]) * t,
+    ]
 }
 
 fn colorref_over(c: [f32; 4], bg: (u8, u8, u8)) -> COLORREF {
     to_colorref(blend_over_u8(c, bg))
 }
 
-fn solid_brush(rgb: (u8, u8, u8)) -> HBRUSH {
+pub(crate) fn solid_brush(rgb: (u8, u8, u8)) -> HBRUSH {
     unsafe { CreateSolidBrush(to_colorref(rgb)) }
 }
 
-fn pen_for(color: COLORREF, width_px: f32) -> HPEN {
+pub(crate) fn pen_for(color: COLORREF, width_px: f32) -> HPEN {
     unsafe { CreatePen(PS_SOLID, (width_px.round() as i32).max(1), color) }
 }
 
-fn px_rect(r: D2D_RECT_F, scale: f32) -> RECT {
-    RECT {
-        left: px(r.left, scale),
-        top: px(r.top, scale),
-        right: px(r.right, scale),
-        bottom: px(r.bottom, scale),
-    }
-}
 
 impl Renderer {
     pub fn new(
@@ -180,20 +112,16 @@ impl Renderer {
         colors: ResolvedColors,
     ) -> windows::core::Result<Self> {
         let family = if font_name.trim().is_empty() { "Microsoft YaHei" } else { font_name.trim() };
+        let text = TextSystem::new(family)?;
         unsafe {
-            let buf_dc = CreateCompatibleDC(None);
-            let placeholder_bmp = CreateCompatibleBitmap(buf_dc, 1, 1);
             Ok(Self {
-                fonts: build_fonts(family, dpi),
+                text,
                 font_name: family.to_string(),
                 colors,
                 dpi,
                 scroll_x: 0.0,
-                scratch_dc: CreateCompatibleDC(None),
                 bmp_dc: CreateCompatibleDC(None),
-                buf_dc,
-                buf_bmp: HBITMAP(std::ptr::null_mut()),
-                placeholder_bmp,
+                target: None,
                 buf_w: 0,
                 buf_h: 0,
                 bitmaps: HashMap::new(),
@@ -204,7 +132,9 @@ impl Renderer {
     pub fn set_dpi(&mut self, dpi: f32) {
         if (self.dpi - dpi).abs() > 0.01 {
             self.dpi = dpi;
-            self.fonts = build_fonts(&self.font_name, self.dpi);
+            self.target = None;
+            self.buf_w = 0;
+            self.buf_h = 0;
             self.clear_bitmaps();
         }
     }
@@ -214,10 +144,12 @@ impl Renderer {
     }
 
     pub fn set_font(&mut self, font_name: &str) {
-        if self.font_name != font_name {
-            let family = if font_name.trim().is_empty() { "Microsoft YaHei" } else { font_name.trim() };
-            self.font_name = family.to_string();
-            self.fonts = build_fonts(family, self.dpi);
+        let family = if font_name.trim().is_empty() { "Microsoft YaHei" } else { font_name.trim() };
+        if self.font_name != family {
+            if let Ok(text) = TextSystem::new(family) {
+                self.text = text;
+                self.font_name = family.to_string();
+            }
         }
     }
 
@@ -231,95 +163,30 @@ impl Renderer {
         }
     }
 
-    /// Release the offscreen DIB while the window is hidden to keep idle commit low.
+    /// Release the offscreen bitmap target while hidden to keep idle commit low.
     pub fn release_buffer(&mut self) {
-        unsafe {
-            if !self.buf_bmp.0.is_null() {
-                // Deselect before DeleteObject: deleting a bitmap still selected into a DC fails
-                // and leaks the entire multi-MB DIB section on every hide.
-                if !self.placeholder_bmp.0.is_null() {
-                    SelectObject(self.buf_dc, HGDIOBJ(self.placeholder_bmp.0));
-                }
-                let _ = DeleteObject(HGDIOBJ(self.buf_bmp.0));
-                self.buf_bmp = HBITMAP(std::ptr::null_mut());
-                self.buf_w = 0;
-                self.buf_h = 0;
-            }
-        }
+        self.target = None;
+        self.buf_w = 0;
+        self.buf_h = 0;
     }
 
-    fn draw_text_rect(
+    fn draw_text(
         &self,
-        mdc: HDC,
-        s: &[u16],
-        font: HFONT,
+        target: &IDWriteBitmapRenderTarget,
+        font: FontId,
+        text: &str,
         color: COLORREF,
         rect: D2D_RECT_F,
-        flags: DRAW_TEXT_FORMAT,
+        align: HAlign,
+        ellipsis: bool,
     ) {
-        if s.is_empty() {
-            return;
-        }
-        let scale = self.dpi / 96.0;
-        let mut r = px_rect(rect, scale);
-        let mut u = s.to_vec();
-        unsafe {
-            // DrawTextExW mispositions/clips under TA_BASELINE; DT_VCENTER needs TA_TOP.
-            let old_align = SetTextAlign(mdc, TEXT_ALIGN_OPTIONS(0)); // TA_TOP
-            let old_font = SelectObject(mdc, HGDIOBJ(font.0));
-            let old_color = SetTextColor(mdc, color);
-            let _ = DrawTextExW(mdc, &mut u, &mut r, flags, None);
-            SetTextColor(mdc, old_color);
-            SelectObject(mdc, old_font);
-            SetTextAlign(mdc, TEXT_ALIGN_OPTIONS(old_align));
-        }
-    }
-
-    fn measure_text_dip(&self, font: HFONT, s: &[u16]) -> f32 {
-        if s.is_empty() {
-            return 0.0;
-        }
-        unsafe {
-            let old_font = SelectObject(self.scratch_dc, HGDIOBJ(font.0));
-            let mut sz = SIZE::default();
-            let _ = GetTextExtentPoint32W(self.scratch_dc, s, &mut sz);
-            SelectObject(self.scratch_dc, old_font);
-            sz.cx as f32 / (self.dpi / 96.0)
-        }
-    }
-
-    /// Cumulative prefix widths (in DIP) for each UTF-16 code unit offset of `rendered`.
-    fn prefix_widths(&self, rendered: &[u16]) -> Vec<f32> {
-        let n = rendered.len();
-        let mut out = vec![0.0f32; n + 1];
-        if n == 0 {
-            return out;
-        }
-        let mut alp = vec![0i32; n];
-        unsafe {
-            let old_font = SelectObject(self.scratch_dc, HGDIOBJ(self.fonts.input.0));
-            let mut sz = SIZE::default();
-            let _ = GetTextExtentExPointW(
-                self.scratch_dc,
-                PCWSTR(rendered.as_ptr()),
-                n as i32,
-                n as i32,
-                None,
-                Some(alp.as_mut_ptr()),
-                &mut sz,
-            );
-            SelectObject(self.scratch_dc, old_font);
-        }
-        let scale = self.dpi / 96.0;
-        for (i, v) in alp.into_iter().enumerate() {
-            out[i + 1] = v as f32 / scale;
-        }
-        out
+        self.text.draw(target, font, text, color, (rect.left, rect.top, rect.right, rect.bottom), align, ellipsis);
     }
 
     pub fn caret_client_dip(&self, edit: &EditBuffer) -> (f32, f32) {
         let (rendered, _, visual_caret) = edit.rendered();
-        let widths = self.prefix_widths(&rendered);
+        let text = String::from_utf16_lossy(&rendered);
+        let widths = self.text.prefix_widths(FontId::Input, &text);
         let pos = visual_caret.min(widths.len().saturating_sub(1));
         let x = INPUT_X - self.scroll_x + widths[pos];
         (x.clamp(20.0, WIN_W - 24.0), 48.0)
@@ -327,7 +194,8 @@ impl Renderer {
 
     pub fn hit_test_input(&self, edit: &EditBuffer, x_dip: f32, _y_dip: f32) -> usize {
         let (rendered, _, _) = edit.rendered();
-        let widths = self.prefix_widths(&rendered);
+        let text = String::from_utf16_lossy(&rendered);
+        let widths = self.text.prefix_widths(FontId::Input, &text);
         let rel_x = x_dip - INPUT_X + self.scroll_x;
         let n = rendered.len();
         let mut pos = n;
@@ -341,7 +209,7 @@ impl Renderer {
         floor_boundary(&rendered, pos)
     }
 
-    fn draw_footer(&self, mdc: HDC, f: &FooterView, rows_count: usize) {
+    fn draw_footer(&self, target: &IDWriteBitmapRenderTarget, f: &FooterView, rows_count: usize) {
         let mut groups: Vec<Vec<(&str, bool)>> = Vec::new();
         if !f.show_list {
             groups.push(vec![("↓", true), (" 常用", false)]);
@@ -374,52 +242,39 @@ impl Renderer {
         };
         groups.push(vec![("Esc", true), (esc_label, false)]);
 
-        let mut prepared: Vec<Vec<(Vec<u16>, bool, f32, HFONT)>> = Vec::new();
+        let mut prepared: Vec<Vec<(String, bool, f32)>> = Vec::new();
         let mut total_w = 0.0f32;
         for g in &groups {
             let mut runs = Vec::new();
             let mut gw = 0.0f32;
             for (txt, key) in g {
-                let u = wide(txt);
-                let font = if *key { self.fonts.footer_key } else { self.fonts.footer };
-                let w = self.measure_text_dip(font, &u);
+                let w = self.text.measure_width(FontId::Footer, txt);
                 gw += w;
-                runs.push((u, *key, w, font));
+                runs.push(((*txt).to_string(), *key, w));
             }
             total_w += gw;
             prepared.push(runs);
         }
         total_w += 12.0 * groups.len().saturating_sub(1) as f32;
         let mut x = ((WIN_W - total_w) * 0.5).max(16.0);
-        let footer_text_y = footer_text_y(f.show_list, rows_count);
+        let top = footer_text_y(f.show_list, rows_count);
         let c_key = colorref_for(self.colors.accent, self.colors.bg);
         let c_lbl = colorref_for(self.colors.muted, self.colors.bg);
-        unsafe {
-            let old_font = SelectObject(mdc, HGDIOBJ(self.fonts.footer.0));
-            let old_align = SetTextAlign(mdc, TA_BASELINE);
-            for runs in &prepared {
-                let mut rx = x;
-                for (u, is_key, rw, font) in runs {
-                    // DrawTextExW performs font fallback for symbols like ↵ (ExtTextOutW does not).
-                    self.draw_text_rect(
-                        mdc,
-                        u,
-                        *font,
-                        if *is_key { c_key } else { c_lbl },
-                        D2D_RECT_F {
-                            left: rx,
-                            top: footer_text_y - 2.0,
-                            right: rx + *rw + 4.0,
-                            bottom: footer_text_y + 22.0,
-                        },
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                    );
-                    rx += *rw;
-                }
-                x += runs.iter().map(|r| r.2).sum::<f32>() + 12.0;
+        for runs in &prepared {
+            let mut rx = x;
+            for (txt, is_key, rw) in runs {
+                self.text.draw(
+                    target,
+                    FontId::Footer,
+                    txt,
+                    if *is_key { c_key } else { c_lbl },
+                    (rx, top, rx + *rw + 4.0, top + 16.0),
+                    HAlign::Left,
+                    false,
+                );
+                rx += *rw;
             }
-            SetTextAlign(mdc, TEXT_ALIGN_OPTIONS(old_align));
-            SelectObject(mdc, old_font);
+            x += runs.iter().map(|r| r.2).sum::<f32>() + 12.0;
         }
     }
 
@@ -436,7 +291,8 @@ impl Renderer {
         if *w == 0 || *h == 0 {
             return None;
         }
-        let hbmp = rgba_to_bitmap(rgba, *w as i32, *h as i32)?;
+        let radius = (*w as f32) / 6.0;
+        let hbmp = rgba_to_rounded_bitmap(rgba, *w as i32, *h as i32, radius)?;
         if self.bitmaps.len() >= 64 {
             self.clear_bitmaps();
         }
@@ -461,7 +317,7 @@ impl Renderer {
         Some(v)
     }
 
-    fn draw_bitmap_alpha(&self, mdc: HDC, bm: (HBITMAP, i32, i32), y_dip: f32) {
+    fn draw_bitmap_alpha(&self, mdc: HDC, bm: (HBITMAP, i32, i32), y_dip: f32, alpha: u8) {
         let scale = self.dpi / 96.0;
         let (hbmp, sw, sh) = bm;
         unsafe {
@@ -480,7 +336,7 @@ impl Renderer {
                 BLENDFUNCTION {
                     BlendOp: AC_SRC_OVER as u8,
                     BlendFlags: 0,
-                    SourceConstantAlpha: 255,
+                    SourceConstantAlpha: alpha,
                     AlphaFormat: AC_SRC_ALPHA as u8,
                 },
             );
@@ -488,7 +344,7 @@ impl Renderer {
         }
     }
 
-    fn draw_letter_str(&self, mdc: HDC, s: &str, y: f32) {
+    fn draw_letter_str(&self, target: &IDWriteBitmapRenderTarget, mdc: HDC, s: &str, y: f32) {
         let scale = self.dpi / 96.0;
         let border_col = colorref_for(self.colors.border, self.colors.bg);
         let pen = pen_for(border_col, scale);
@@ -510,19 +366,20 @@ impl Renderer {
             SelectObject(mdc, old_br);
             let _ = DeleteObject(HGDIOBJ(pen.0));
         }
-        self.draw_text_rect(
-            mdc,
-            &wide(s),
-            self.fonts.letter,
+        self.draw_text(
+            target,
+            FontId::Letter,
+            s,
             colorref_for(self.colors.accent, self.colors.bg),
             D2D_RECT_F { left: 50.0, top: y + 6.0, right: 74.0, bottom: y + 30.0 },
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            HAlign::Center,
+            false,
         );
     }
 
-    fn draw_letter_avatar(&self, mdc: HDC, name: &str, y: f32) {
+    fn draw_letter_avatar(&self, target: &IDWriteBitmapRenderTarget, mdc: HDC, name: &str, y: f32) {
         let ch = name.trim().chars().next().unwrap_or('?').to_uppercase().to_string();
-        self.draw_letter_str(mdc, &ch, y);
+        self.draw_letter_str(target, mdc, &ch, y);
     }
 
     fn draw_magnifier_and_gradient(&self, mdc: HDC) {
@@ -588,6 +445,8 @@ impl Renderer {
         show_list: bool,
         footer: &FooterView,
         icons: &HashMap<String, (Vec<u8>, u32, u32)>,
+        sel_anim: Option<SelectionAnim>,
+        icon_alpha: &dyn Fn(&str) -> u8,
     ) -> windows::core::Result<()> {
         unsafe {
             let mut cr = RECT::default();
@@ -597,28 +456,15 @@ impl Renderer {
             if pw == 0 || ph == 0 {
                 return Ok(());
             }
-
-            if pw != self.buf_w || ph != self.buf_h || self.buf_bmp.0.is_null() {
-                let mut bmi = BITMAPINFO::default();
-                bmi.bmiHeader.biSize = std::mem::size_of::<windows::Win32::Graphics::Gdi::BITMAPINFOHEADER>() as u32;
-                bmi.bmiHeader.biWidth = pw;
-                bmi.bmiHeader.biHeight = -ph;
-                bmi.bmiHeader.biPlanes = 1;
-                bmi.bmiHeader.biBitCount = 32;
-                bmi.bmiHeader.biCompression = BI_RGB.0 as u32;
-                let mut bits: *mut c_void = std::ptr::null_mut();
-                let hbmp = CreateDIBSection(Some(self.buf_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
-                SelectObject(self.buf_dc, HGDIOBJ(hbmp.0));
-                if !self.buf_bmp.0.is_null() {
-                    let _ = DeleteObject(HGDIOBJ(self.buf_bmp.0));
-                }
-                self.buf_bmp = hbmp;
+            let scale = self.dpi / 96.0;
+            if self.target.is_none() || self.buf_w != pw || self.buf_h != ph {
+                self.target = Some(self.text.create_target(pw as u32, ph as u32, scale)?);
                 self.buf_w = pw;
                 self.buf_h = ph;
             }
+            let target = self.target.as_ref().unwrap().clone();
+            let mdc = target.GetMemoryDC();
 
-            let mdc = self.buf_dc;
-            let scale = self.dpi / 96.0;
             let bg_rgb = blend_rgb(self.colors.bg, self.colors.bg);
             let bg_brush = solid_brush(bg_rgb);
             let full = RECT { left: 0, top: 0, right: pw, bottom: ph };
@@ -627,14 +473,13 @@ impl Renderer {
             let _ = SetBkMode(mdc, TRANSPARENT);
             let _ = SetStretchBltMode(mdc, HALFTONE);
 
-            self.draw_magnifier_and_gradient(mdc);
-
             // Input selection + text/placeholder + underline + caret, clipped horizontally.
             let (rendered, range, visual_caret) = edit.rendered();
-            let widths = self.prefix_widths(&rendered);
+            let rendered_text = String::from_utf16_lossy(&rendered);
+            let widths = self.text.prefix_widths(FontId::Input, &rendered_text);
             let rendered_len = rendered.len();
             let caret_pos = visual_caret.min(rendered_len);
-            let caret_rel_x = widths[caret_pos];
+            let caret_rel_x = widths.get(caret_pos).copied().unwrap_or(0.0);
             let view_w = INPUT_RIGHT - INPUT_X;
             if caret_rel_x - self.scroll_x < 6.0 {
                 self.scroll_x = (caret_rel_x - 6.0).max(0.0);
@@ -663,36 +508,35 @@ impl Renderer {
             }
 
             if rendered_len == 0 {
-                self.draw_text_rect(
-                    mdc,
-                    &wide("搜索应用…"),
-                    self.fonts.input,
+                self.draw_text(
+                    &target,
+                    FontId::Input,
+                    "搜索应用…",
                     colorref_over(self.colors.muted, bg_rgb),
                     D2D_RECT_F { left: INPUT_X, top: 12.0, right: INPUT_RIGHT, bottom: 44.0 },
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    HAlign::Left,
+                    false,
                 );
             } else {
                 let txt_color = colorref_over(self.colors.accent, bg_rgb);
-                let old_font = SelectObject(mdc, HGDIOBJ(self.fonts.input.0));
-                let old_color = SetTextColor(mdc, txt_color);
-                let old_align = SetTextAlign(mdc, TA_BASELINE);
-                let clip = px_rect(
-                    D2D_RECT_F { left: INPUT_X - 3.0, top: 10.0, right: INPUT_RIGHT + 3.0, bottom: 45.0 },
-                    scale,
+                let full_w = widths[rendered_len];
+                self.draw_text(
+                    &target,
+                    FontId::Input,
+                    &rendered_text,
+                    txt_color,
+                    D2D_RECT_F { left: origin_x, top: 12.0, right: origin_x + full_w + 8.0, bottom: 44.0 },
+                    HAlign::Left,
+                    false,
                 );
-                let _ = ExtTextOutW(
-                    mdc,
-                    px(origin_x, scale),
-                    px(35.5, scale),
-                    ETO_CLIPPED,
-                    Some(&clip),
-                    PCWSTR(rendered.as_ptr()),
-                    rendered_len as u32,
-                    None,
-                );
-                SetTextAlign(mdc, TEXT_ALIGN_OPTIONS(old_align));
-                SetTextColor(mdc, old_color);
-                SelectObject(mdc, old_font);
+                // Cover horizontal overflow outside the input viewport; the magnifier is
+                // drawn afterwards so erasing its region and redrawing is safe.
+                let cover = solid_brush(bg_rgb);
+                let left_strip = RECT { left: 0, top: px(10.0, scale), right: px(INPUT_X - 3.0, scale), bottom: px(45.0, scale) };
+                FillRect(mdc, &left_strip, cover);
+                let right_strip = RECT { left: px(INPUT_RIGHT + 3.0, scale), top: px(10.0, scale), right: pw, bottom: px(45.0, scale) };
+                FillRect(mdc, &right_strip, cover);
+                let _ = DeleteObject(HGDIOBJ(cover.0));
 
                 if let Some((start, len)) = range {
                     let s = start.min(rendered_len);
@@ -709,6 +553,8 @@ impl Renderer {
                     }
                 }
             }
+
+            self.draw_magnifier_and_gradient(mdc);
 
             let cx_dip = origin_x + caret_rel_x;
             if cx_dip >= INPUT_X - 2.0 && cx_dip <= INPUT_RIGHT + 2.0 {
@@ -729,22 +575,35 @@ impl Renderer {
                 for (i, r) in rows.iter().enumerate() {
                     let y = LIST_TOP + i as f32 * ROW_H;
                     if r.is_note {
-                        self.draw_text_rect(
-                            mdc,
-                            &wide(&r.name),
-                            self.fonts.sub,
+                        self.draw_text(
+                            &target,
+                            FontId::Sub,
+                            &r.name,
                             colorref_over(self.colors.muted, bg_rgb),
                             D2D_RECT_F { left: 27.0, top: y + 10.0, right: 613.0, bottom: y + 26.0 },
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                            HAlign::Left,
+                            true,
                         );
                         continue;
                     }
 
                     let (cl, ct, cr2, cb) = row_rect(i, self.dpi);
                     let d = (16.0 * scale).round() as i32;
-                    if r.selected {
-                        let fill = solid_brush(blend_over_u8(self.colors.accent_row, bg_rgb));
-                        let pen = pen_for(colorref_over(self.colors.accent_dim, bg_rgb), scale);
+                    let anim = sel_anim.filter(|a| a.progress < 0.999);
+                    let sel_t = if r.selected {
+                        anim.map(|a| a.progress).unwrap_or(1.0)
+                    } else if anim.and_then(|a| a.from) == Some(i) {
+                        1.0 - anim.map(|a| a.progress).unwrap_or(1.0)
+                    } else {
+                        0.0
+                    };
+                    if sel_t > 0.001 {
+                        let mut row_color = self.colors.accent_row;
+                        row_color[3] *= sel_t;
+                        let mut dim_color = self.colors.accent_dim;
+                        dim_color[3] *= sel_t;
+                        let fill = solid_brush(blend_over_u8(row_color, bg_rgb));
+                        let pen = pen_for(colorref_over(dim_color, bg_rgb), scale);
                         let old_pen = SelectObject(mdc, HGDIOBJ(pen.0));
                         let old_br = SelectObject(mdc, HGDIOBJ(fill.0));
                         let _ = RoundRect(mdc, cl, ct, cr2, cb, d, d);
@@ -762,71 +621,94 @@ impl Renderer {
                         let _ = DeleteObject(HGDIOBJ(fill.0));
                     }
 
-                    self.draw_text_rect(
-                        mdc,
-                        &wide(&(r.idx + 1).to_string()),
-                        self.fonts.idx,
-                        colorref_over(if r.selected { self.colors.accent } else { self.colors.muted }, bg_rgb),
+                    let idx_color = lerp_color(self.colors.muted, self.colors.accent, sel_t);
+                    self.draw_text(
+                        &target,
+                        FontId::Idx,
+                        &(r.idx + 1).to_string(),
+                        colorref_over(idx_color, bg_rgb),
                         D2D_RECT_F { left: 27.0, top: y + 10.0, right: 42.0, bottom: y + 26.0 },
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        HAlign::Center,
+                        false,
                     );
 
                     match &r.avatar {
                         Some(AvatarSpec::Emoji(e)) => {
                             if let Some(bm) = self.bitmap_for_emoji(e) {
-                                self.draw_bitmap_alpha(mdc, bm, y);
+                                self.draw_bitmap_alpha(mdc, bm, y, 255);
                             } else {
-                                self.draw_text_rect(
-                                    mdc,
-                                    &wide(e),
-                                    self.fonts.emoji_text,
+                                self.draw_text(
+                                    &target,
+                                    FontId::Emoji,
+                                    e,
                                     colorref_over(self.colors.text, bg_rgb),
                                     D2D_RECT_F { left: 50.0, top: y + 6.0, right: 74.0, bottom: y + 30.0 },
-                                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                                    HAlign::Center,
+                                    false,
                                 );
                             }
                         }
                         Some(AvatarSpec::Icon(path)) => {
                             if let Some(bm) = self.bitmap_for_icon(path, icons) {
-                                self.draw_bitmap_alpha(mdc, bm, y);
+                                self.draw_bitmap_alpha(mdc, bm, y, icon_alpha(path));
                             } else {
-                                self.draw_letter_avatar(mdc, &r.name, y);
+                                self.draw_letter_avatar(&target, mdc, &r.name, y);
                             }
                         }
-                        Some(AvatarSpec::Letter(ch)) => self.draw_letter_str(mdc, ch, y),
+                        Some(AvatarSpec::Letter(ch)) => self.draw_letter_str(&target, mdc, ch, y),
                         None => {}
                     }
 
-                    let name_col = if r.selected { self.colors.accent } else { self.colors.text_head };
-                    self.draw_text_rect(
-                        mdc,
-                        &wide(&r.name),
-                        self.fonts.name,
+                    let name_col = lerp_color(self.colors.text_head, self.colors.accent, sel_t);
+                    if sel_t >= 0.999 {
+                        let row_bg = blend_over_u8(self.colors.accent_row, bg_rgb);
+                        let glow = to_colorref(blend_over_u8(self.colors.glow_color, row_bg));
+                        for (gx, gy) in [(-1.25f32, 0.0f32), (1.25, 0.0), (0.0, -1.25), (0.0, 1.25)] {
+                            self.draw_text(
+                                &target,
+                                FontId::Name,
+                                &r.name,
+                                glow,
+                                D2D_RECT_F {
+                                    left: 82.0 + gx,
+                                    top: y + 1.25 + gy,
+                                    right: 613.0 + gx,
+                                    bottom: y + 18.75 + gy,
+                                },
+                                HAlign::Left,
+                                true,
+                            );
+                        }
+                    }
+                    self.draw_text(
+                        &target,
+                        FontId::Name,
+                        &r.name,
                         colorref_over(name_col, bg_rgb),
                         D2D_RECT_F { left: 82.0, top: y + 1.25, right: 613.0, bottom: y + 18.75 },
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        HAlign::Left,
+                        true,
                     );
                     if let Some(sub) = r.sub.as_deref().filter(|s| !s.is_empty()) {
                         let sub_col = if r.sub_current {
                             self.colors.accent
-                        } else if r.selected {
-                            self.colors.sub_on_accent
                         } else {
-                            self.colors.muted
+                            lerp_color(self.colors.muted, self.colors.sub_on_accent, sel_t)
                         };
-                        self.draw_text_rect(
-                            mdc,
-                            &wide(sub),
-                            self.fonts.sub,
+                        self.draw_text(
+                            &target,
+                            FontId::Sub,
+                            sub,
                             colorref_over(sub_col, bg_rgb),
                             D2D_RECT_F { left: 82.0, top: y + 18.75, right: 613.0, bottom: y + 34.75 },
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                            HAlign::Left,
+                            true,
                         );
                     }
                 }
             }
 
-            self.draw_footer(mdc, footer, rows_for_footer);
+            self.draw_footer(&target, footer, rows_for_footer);
 
             let hdc = windows::Win32::Graphics::Gdi::GetDC(Some(hwnd));
             if !hdc.0.is_null() {
@@ -838,20 +720,61 @@ impl Renderer {
     }
 }
 
-fn rgba_to_bitmap(rgba: &[u8], w: i32, h: i32) -> Option<HBITMAP> {
+/// COLORREF of the 1px window border token composited over the window background.
+pub fn border_colorref(colors: &ResolvedColors) -> COLORREF {
+    let bg = blend_rgb(colors.bg, colors.bg);
+    to_colorref(blend_over_u8(colors.border, bg))
+}
+
+/// COLORREF of the raised-surface border token composited over `bg-raised`.
+pub fn raised_border_colorref(colors: &ResolvedColors) -> COLORREF {
+    let bg = blend_rgb(colors.bg_raised, colors.bg_raised);
+    to_colorref(blend_over_u8(colors.border_raised, bg))
+}
+
+fn inside_round_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> bool {
+    if r <= 0.0 {
+        return x >= 0.0 && y >= 0.0 && x <= w && y <= h;
+    }
+    let cx = if x < r { r } else if x > w - r { w - r } else { return y >= 0.0 && y <= h };
+    let cy = if y < r { r } else if y > h - r { h - r } else { return x >= 0.0 && x <= w };
+    (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r
+}
+
+/// Convert top-down RGBA into a premultiplied HBITMAP with an antialiased rounded-corner mask.
+fn rgba_to_rounded_bitmap(rgba: &[u8], w: i32, h: i32, radius: f32) -> Option<HBITMAP> {
     if w <= 0 || h <= 0 || rgba.len() < (w * h * 4) as usize {
         return None;
     }
-    let mut bgra = Vec::with_capacity((w * h * 4) as usize);
-    for p in rgba.chunks_exact(4) {
-        let a = p[3] as u32;
-        bgra.push(((p[2] as u32 * a + 127) / 255) as u8);
-        bgra.push(((p[1] as u32 * a + 127) / 255) as u8);
-        bgra.push(((p[0] as u32 * a + 127) / 255) as u8);
-        bgra.push(p[3]);
+    let n = (w * h) as usize;
+    let mut bgra = Vec::with_capacity(n * 4);
+    let wf = w as f32;
+    let hf = h as f32;
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            let p = &rgba[idx..idx + 4];
+            let mut cov = 0.0f32;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let px = x as f32 + (sx as f32 + 0.5) / 4.0;
+                    let py = y as f32 + (sy as f32 + 0.5) / 4.0;
+                    if inside_round_rect(px, py, wf, hf, radius) {
+                        cov += 1.0;
+                    }
+                }
+            }
+            cov /= 16.0;
+            let a = (p[3] as f32 * cov).round() as u32;
+            bgra.push(((p[2] as u32 * a + 127) / 255) as u8);
+            bgra.push(((p[1] as u32 * a + 127) / 255) as u8);
+            bgra.push(((p[0] as u32 * a + 127) / 255) as u8);
+            bgra.push(a as u8);
+        }
     }
     bgra_to_bitmap(&bgra, w, h)
 }
+
 
 fn bgra_to_bitmap(bgra: &[u8], w: i32, h: i32) -> Option<HBITMAP> {
     if bgra.len() < (w * h * 4) as usize {

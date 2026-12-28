@@ -2,7 +2,9 @@
 
 mod edit;
 mod emoji_assets;
+mod menu;
 mod render;
+mod text;
 mod tray;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -11,6 +13,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 use windows::core::{GUID, PCWSTR};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::TextServices::{
@@ -18,11 +21,11 @@ use windows::Win32::UI::TextServices::{
     TF_PROFILETYPE_INPUTPROCESSOR, TF_PROFILETYPE_KEYBOARDLAYOUT,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, GlobalFree, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
+    CloseHandle, GetLastError, GlobalFree, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, COLORREF,
     ERROR_ALREADY_EXISTS, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, FONT_CHARSET, LOGFONTW, MONITORINFO,
@@ -58,10 +61,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateCaret, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
     GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, IsWindowVisible,
-    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetCaretPos, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CHAR,
+    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetCaretPos, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    CREATESTRUCTW, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HWND_TOPMOST, IDC_ARROW,
+    LWA_ALPHA, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WA_INACTIVE,
+    WM_TIMER, WS_EX_LAYERED, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CHAR,
     WM_CLOSE, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY,
     WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY, WM_IME_SETCONTEXT,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
@@ -91,6 +95,24 @@ const WM_TEST_IME_PROFILE: u32 = WM_APP + 77;
 
 const REMOVE_PORTABLE_BASE: usize = 2000;
 const MAX_ICON_TRIES: u32 = 3;
+
+const TIMER_SHOW: usize = 11;
+const TIMER_SEL: usize = 12;
+const TIMER_ICON: usize = 13;
+const ICON_ANIM_MS: f32 = 120.0;
+const SHOW_ANIM_MS: f32 = 100.0;
+const SHOW_RISE_DIP: f32 = 4.0;
+const SEL_ANIM_MS: f32 = 120.0;
+
+/// Test-only DPI override (honored only when `XON_TEST_HOOKS=1`) so the
+/// 100%/125%/150%/200% layouts can be verified on a single-DPI machine.
+pub(crate) fn forced_dpi() -> Option<f32> {
+    if std::env::var_os("XON_TEST_HOOKS").is_some() {
+        std::env::var("XON_TEST_DPI").ok().and_then(|v| v.parse::<f32>().ok()).filter(|d| *d >= 48.0)
+    } else {
+        None
+    }
+}
 
 type IconQueue = Arc<(Mutex<VecDeque<(String, Option<String>, u32)>>, Condvar)>;
 
@@ -173,6 +195,38 @@ fn parse_accelerator(s: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
     Some((mods, vk))
 }
 
+/// CSS `cubic-bezier(0.2, 0, 0, 1)` evaluated at progress `x`.
+fn scale_of(dpi: f32) -> f32 {
+    dpi / 96.0
+}
+
+fn ease_out(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..20 {
+        let mid = (lo + hi) * 0.5;
+        let cx = 3.0 * (1.0 - mid) * (1.0 - mid) * mid * 0.2 + mid * mid * mid;
+        if cx < x {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let t = (lo + hi) * 0.5;
+    3.0 * (1.0 - t) * t * t + t * t * t
+}
+
+struct ShowAnim {
+    start: Instant,
+    x: i32,
+    y: i32,
+}
+
+struct SelAnim {
+    from: Option<usize>,
+    start: Instant,
+}
+
 struct App {
     dir: PathBuf,
     store: xon_core::config::ConfigStore,
@@ -214,6 +268,10 @@ struct App {
     hotkey_registered: bool,
     visible: bool,
     last_hwnd: isize,
+    show_anim: Option<ShowAnim>,
+    sel_anim: Option<SelAnim>,
+    last_cursor: Option<(i32, i32)>,
+    icon_fade: HashMap<String, Instant>,
 }
 
 impl App {
@@ -268,6 +326,10 @@ impl App {
             hotkey_registered: false,
             visible: false,
             last_hwnd: 0,
+            show_anim: None,
+            sel_anim: None,
+            last_cursor: None,
+            icon_fade: HashMap::new(),
         }
     }
 
@@ -319,6 +381,17 @@ impl App {
 
     fn apply_appearance(&mut self, appearance: &xon_core::theme::ThemeAppearance) {
         let colors = xon_core::theme::resolved_colors(appearance);
+        if self.last_hwnd != 0 {
+            let c = render::border_colorref(&colors);
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    HWND(self.last_hwnd as *mut c_void),
+                    DWMWA_BORDER_COLOR,
+                    &c as *const _ as *const c_void,
+                    std::mem::size_of_val(&c) as u32,
+                );
+            }
+        }
         if let Some(r) = self.renderer.as_mut() {
             r.set_theme(colors);
         }
@@ -346,7 +419,81 @@ impl App {
         })
     }
 
+    fn cancel_animations(&mut self, hwnd: HWND) {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_SHOW);
+            let _ = KillTimer(Some(hwnd), TIMER_SEL);
+        }
+        self.show_anim = None;
+        self.sel_anim = None;
+    }
+
+    fn finish_show_anim(&mut self, hwnd: HWND) {
+        let Some(a) = self.show_anim.take() else { return };
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_SHOW);
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            let (pw, ph) = layout::window_px(self.dpi, self.logical_h);
+            let _ = SetWindowPos(hwnd, None, a.x, a.y, pw, ph, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+
+    fn finish_sel_anim(&mut self, hwnd: HWND) {
+        if self.sel_anim.is_none() {
+            return;
+        }
+        self.sel_anim = None;
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_SEL);
+        }
+        self.draw(hwnd);
+    }
+
+    fn interrupt_animations(&mut self, hwnd: HWND) {
+        self.finish_show_anim(hwnd);
+        if self.sel_anim.is_some() {
+            self.finish_sel_anim(hwnd);
+        }
+    }
+
+    fn on_timer(&mut self, hwnd: HWND, id: usize) {
+        if id == TIMER_SHOW {
+            let Some((start, x, y)) = self.show_anim.as_ref().map(|a| (a.start, a.x, a.y)) else { return };
+            let t = start.elapsed().as_secs_f32() * 1000.0 / SHOW_ANIM_MS;
+            if t >= 1.0 || !self.visible {
+                self.finish_show_anim(hwnd);
+                return;
+            }
+            let e = ease_out(t);
+            let alpha = (255.0 * e).round().clamp(1.0, 255.0) as u8;
+            let rise = (SHOW_RISE_DIP * self.dpi / 96.0).round() as i32;
+            let yy = y + ((rise as f32) * (1.0 - e)).round() as i32;
+            unsafe {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                let _ = SetWindowPos(hwnd, None, x, yy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        } else if id == TIMER_SEL {
+            let Some(start) = self.sel_anim.as_ref().map(|a| a.start) else { return };
+            if start.elapsed().as_secs_f32() * 1000.0 >= SEL_ANIM_MS {
+                self.finish_sel_anim(hwnd);
+            } else {
+                self.draw(hwnd);
+            }
+        } else if id == TIMER_ICON {
+            self.icon_fade.retain(|_, start| start.elapsed().as_secs_f32() * 1000.0 < ICON_ANIM_MS);
+            if self.icon_fade.is_empty() {
+                unsafe { let _ = KillTimer(Some(hwnd), TIMER_ICON); }
+                if self.visible { self.draw(hwnd); }
+            } else if self.visible {
+                self.draw(hwnd);
+            }
+        }
+    }
+
     fn reset_view_state(&mut self, hwnd: HWND) {
+        self.cancel_animations(hwnd);
+        self.icon_fade.clear();
+        unsafe { let _ = KillTimer(Some(hwnd), TIMER_ICON); }
         self.edit.reset();
         self.view = ViewState::default();
         self.browsing = false;
@@ -397,8 +544,19 @@ impl App {
         if self.selected == i {
             return;
         }
+        let old = self.selected;
         self.selected = i;
         self.view.select(i);
+        let from = if old >= 0 && (old as usize) < self.view.rows.len() && !self.view.rows[old as usize].is_note {
+            Some(old as usize)
+        } else {
+            None
+        };
+        self.sel_anim = Some(SelAnim { from, start: Instant::now() });
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_SEL);
+            SetTimer(Some(hwnd), TIMER_SEL, 16, None);
+        }
         self.sync_preview();
         self.draw(hwnd);
         self.trace_view_state();
@@ -507,6 +665,7 @@ impl App {
             self.icon_queued.remove(&path);
             match res {
                 Some(pixels) => {
+                    self.icon_fade.insert(path.clone(), Instant::now());
                     self.icon_pixels.insert(path, pixels);
                 }
                 None => {
@@ -514,6 +673,9 @@ impl App {
                     self.icon_tries.insert(path, t);
                 }
             }
+        }
+        if !self.icon_fade.is_empty() {
+            unsafe { SetTimer(Some(hwnd), TIMER_ICON, 16, None); }
         }
         if self.visible {
             self.recompute(hwnd);
@@ -646,6 +808,20 @@ impl App {
                 Err(e) => self.trace("render_init_err", &format!("{e:?}")),
             }
         }
+        let sel_anim = self.sel_anim.as_ref().map(|a| {
+            let t = (a.start.elapsed().as_secs_f32() * 1000.0 / SEL_ANIM_MS).clamp(0.0, 1.0);
+            render::SelectionAnim { from: a.from, progress: ease_out(t) }
+        });
+        let fades = &self.icon_fade;
+        let icon_alpha = move |path: &str| -> u8 {
+            match fades.get(path) {
+                Some(start) => {
+                    let t = (start.elapsed().as_secs_f32() * 1000.0 / ICON_ANIM_MS).clamp(0.0, 1.0);
+                    (ease_out(t) * 255.0).round() as u8
+                }
+                None => 255,
+            }
+        };
         if let Some(r) = self.renderer.as_mut() {
             if let Err(e) = r.render(
                 hwnd,
@@ -654,6 +830,8 @@ impl App {
                 self.view.show_list,
                 &self.view.footer,
                 &self.icon_pixels,
+                sel_anim,
+                &icon_alpha,
             ) {
                 self.trace("render_err", &format!("{e:?}"));
             }
@@ -691,6 +869,9 @@ impl App {
                 let d = GetDpiForWindow(hwnd);
                 if d > 0 { self.dpi = d as f32; }
             }
+            if let Some(d) = forced_dpi() {
+                self.dpi = d;
+            }
             self.icon_target_px.store(layout::icon_px(self.dpi), std::sync::atomic::Ordering::Relaxed);
             if let Some(r) = self.renderer.as_mut() {
                 r.set_dpi(self.dpi);
@@ -710,11 +891,17 @@ impl App {
             let x = mi.rcWork.left + (ww - pw).max(0) / 2;
             let y = mi.rcWork.top + (wh - ph).max(0) / 2;
 
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, pw, ph, SWP_NOACTIVATE);
+            let rise = (SHOW_RISE_DIP * scale_of(self.dpi)).round() as i32;
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y + rise, pw, ph, SWP_NOACTIVATE);
             self.visible = true;
             let _ = ShowWindow(hwnd, SW_SHOW);
             force_foreground(hwnd);
+            self.last_cursor = Some((pt.x, pt.y));
             self.draw(hwnd);
+            self.show_anim = Some(ShowAnim { start: Instant::now(), x, y });
+            let _ = KillTimer(Some(hwnd), TIMER_SHOW);
+            SetTimer(Some(hwnd), TIMER_SHOW, 16, None);
             self.trace("show", &format!("dpi={} pos=({},{}) size=({},{})", self.dpi, x, y, pw, ph));
         }
     }
@@ -768,10 +955,13 @@ impl App {
         self.set_active(row as i32, hwnd);
 
         let items = vec![
-            MenuItem::Item(tray::CM_RUN_ADMIN, "以管理员身份运行".to_string()),
-            MenuItem::Item(tray::CM_REVEAL, "打开文件所在的位置".to_string()),
+            (tray::CM_RUN_ADMIN, "以管理员身份运行".to_string()),
+            (tray::CM_REVEAL, "打开文件所在的位置".to_string()),
         ];
-        let picked = tray::show_popup_menu(hwnd, &items, x, y, &mut self.modal_guard);
+        let colors = xon_core::theme::resolved_colors(&self.theme_module.appearance());
+        self.modal_guard += 1;
+        let picked = menu::show_menu(hwnd, (x, y), &items, colors, &self.cfg.font);
+        self.modal_guard = self.modal_guard.saturating_sub(1);
         match picked {
             Some(id) if id == tray::CM_RUN_ADMIN => {
                 self.launch(hwnd, &app, true);
@@ -1308,8 +1498,26 @@ unsafe extern "system" fn wnd_proc(
     }
     let state = &mut *(ptr as *mut App);
 
+    if matches!(
+        msg,
+        WM_KEYDOWN
+            | WM_SYSKEYDOWN
+            | WM_CHAR
+            | WM_IME_COMPOSITION
+            | WM_IME_STARTCOMPOSITION
+            | WM_LBUTTONDOWN
+            | WM_RBUTTONUP
+            | WM_CONTEXTMENU
+    ) {
+        state.interrupt_animations(hwnd);
+    }
+
     match msg {
         WM_CREATE => LRESULT(0),
+        WM_TIMER => {
+            state.on_timer(hwnd, (wparam.0 & 0xffff) as usize);
+            LRESULT(0)
+        }
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -1545,6 +1753,14 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            let mut cur = POINT::default();
+            let _ = GetCursorPos(&mut cur);
+            let pos = (cur.x, cur.y);
+            let synthetic = !state.mouse_drag && state.last_cursor == Some(pos);
+            state.last_cursor = Some(pos);
+            if synthetic {
+                return LRESULT(0);
+            }
             if state.mouse_drag {
                 set_caret_from_mouse(hwnd, state, lparam, true);
             } else {
@@ -1923,7 +2139,7 @@ fn main() {
         let hinst = HINSTANCE(hmodule.0);
         let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
         let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW,
             lpfnWndProc: Some(wnd_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
@@ -1948,7 +2164,7 @@ fn main() {
         let mut dx = 96u32;
         let mut dy = 96u32;
         let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        let dpi = dx as f32;
+        let dpi = forced_dpi().unwrap_or(dx as f32);
         let (pw, ph) = layout::window_px(dpi, CHROME_H);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -1968,7 +2184,7 @@ fn main() {
         let mut app = Box::new(App::new(store, cfg, system_theme, icon_queue.clone(), icon_results.clone(), index_req_tx, dpi));
         let app_ptr = (&mut *app) as *mut App as *const c_void;
         let hwnd = match CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             PCWSTR(class_w.as_ptr()),
             PCWSTR(title_w.as_ptr()),
             WS_POPUP,
@@ -1996,6 +2212,13 @@ fn main() {
             DWMWA_WINDOW_CORNER_PREFERENCE,
             &pref as *const _ as *const c_void,
             std::mem::size_of_val(&pref) as u32,
+        );
+        let border = render::border_colorref(&xon_core::theme::resolved_colors(&app.theme_module.appearance()));
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border as *const _ as *const c_void,
+            std::mem::size_of_val(&border) as u32,
         );
 
         // Tray icon (tooltip carries current accelerator, restart-to-change matches config).
@@ -2067,6 +2290,19 @@ mod tests {
         assert_eq!(parse_accelerator("Alt+F12").unwrap().1, 123);
         assert!(parse_accelerator("Bogus+Space").is_none());
         assert!(parse_accelerator("").is_none());
+    }
+
+    #[test]
+    fn ease_out_matches_css_curve_bounds() {
+        assert!(ease_out(0.0).abs() < 1e-4);
+        assert!((ease_out(1.0) - 1.0).abs() < 1e-4);
+        assert!(ease_out(0.5) > 0.5);
+        let mut prev = 0.0;
+        for i in 0..=20 {
+            let v = ease_out(i as f32 / 20.0);
+            assert!(v + 1e-6 >= prev);
+            prev = v;
+        }
     }
 
     #[test]
