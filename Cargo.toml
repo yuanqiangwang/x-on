@@ -1,7 +1,6 @@
 [workspace]
 members = [".", "core"]
 default-members = ["."]
-exclude = ["src-tauri"]
 resolver = "2"
 
 [package]
@@ -13,7 +12,7 @@ edition = "2021"
 license = "MIT"
 
 [[bin]]
-name = "xon-native"
+name = "xon"
 path = "src-native/main.rs"
 
 [dependencies]

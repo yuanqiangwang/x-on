@@ -1,8 +1,8 @@
 # ADR 0001 — 不透明窗口 + DOM 哑光毛玻璃
 
-- **Status**: Accepted（2026-09-09 修订，**决策不变**，补充了根因与配套实践）
+- **Status**: Superseded（2026-12-28：已迁移至纯 Rust Win32 + GDI 原生窗口，不再使用 WebView2/DOM；本文保留为历史决策记录）
 - **Date**: 2026-09-05
-- **Last reviewed**: 2026-09-09
+- **Last reviewed**: 2026-12-28
 
 ## Context
 

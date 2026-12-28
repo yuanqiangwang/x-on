@@ -12,7 +12,7 @@
       typing   one char   -> window grew (results painted)
       cold     process start -> first usable window
       idle     CPU + memory while hidden
-      size     installer / exe size on disk
+      size     release exe size on disk
 
     Everything is measured on one machine in one session; the report embeds the
     hardware, OS and app version so a number is never quoted without context.
@@ -39,6 +39,7 @@ param(
     [int]$SettleSeconds = 15,
     [int]$IdleSeconds = 15,
     [char]$TypingChar = 'c',
+    [string]$HotkeyKey = 'Space',
     [switch]$ColdStart,
     [switch]$SkipIdle,
     [switch]$UpdateReadme
@@ -49,7 +50,7 @@ $ErrorActionPreference = "Stop"
 # --------------------------------------------------------------------------
 # Win32 interop. keybd_event (not SendInput) keeps this to four flat calls:
 # no INPUT struct size to get wrong, and injected input still trips
-# RegisterHotKey, which is what tauri-plugin-global-shortcut uses.
+# RegisterHotKey, which is what RegisterHotKey listens for.
 # --------------------------------------------------------------------------
 if (-not ("XonBench.Native" -as [type])) {
     Add-Type -TypeDefinition @'
@@ -105,10 +106,18 @@ function Send-Vk([byte]$vk) {
 }
 
 function Send-Summon {
-    # Alt down, Space down/up, Alt up — one synthetic Alt+Space.
+    # Alt down, summon key down/up, Alt up (default Alt+Space; -HotkeyKey F12 allows Alt+F12 runs).
+    $vkKey = switch ($HotkeyKey.ToUpper()) {
+        'SPACE' { 0x20 }
+        'F9'    { 0x78 }
+        'F10'   { 0x79 }
+        'F11'   { 0x7A }
+        'F12'   { 0x7B }
+        default { [byte][int][char]::ToUpper($HotkeyKey[0]) }
+    }
     [XonBench.Native]::keybd_event($VK_MENU, 0, 0, [IntPtr]::Zero)
-    [XonBench.Native]::keybd_event($VK_SPACE, 0, 0, [IntPtr]::Zero)
-    [XonBench.Native]::keybd_event($VK_SPACE, 0, $KEYEVENTF_KEYUP, [IntPtr]::Zero)
+    [XonBench.Native]::keybd_event([byte]$vkKey, 0, 0, [IntPtr]::Zero)
+    [XonBench.Native]::keybd_event([byte]$vkKey, 0, $KEYEVENTF_KEYUP, [IntPtr]::Zero)
     [XonBench.Native]::keybd_event($VK_MENU, 0, $KEYEVENTF_KEYUP, [IntPtr]::Zero)
 }
 
@@ -248,35 +257,25 @@ function Get-Stats([double[]]$samples) {
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $ExePath) {
     $candidates = @(
-        (Join-Path $root "src-tauri/target/release/xon.exe"),
-        (Join-Path $root "src-tauri/target/debug/xon.exe")
+        (Join-Path $root "target/release/xon.exe"),
+        (Join-Path $root "target/debug/xon.exe")
     ) | Where-Object { Test-Path $_ }
     if ($candidates.Count -gt 0) { $ExePath = $candidates[0] }
 }
 $procName = "xon"
 if ($ExePath) { $procName = [System.IO.Path]::GetFileNameWithoutExtension($ExePath) }
 
-# Which processes count toward xon's own footprint.
-#
-# xon is a LAUNCHER: every app the user starts from it becomes a DIRECT CHILD of
-# the xon process, and those children outlive xon. A naive "collect every
-# descendant" walk therefore measures "which apps did you launch from xon today"
-# instead of what xon costs. Measured 2026-09-17: Weixin, QQ, Obsidian and
-# aTrustTray all showed up as children (creation timestamps after xon's, so real
-# children, not recycled PIDs) and turned a true 281 MB into a reported
-# 3,606 MB. The 2026-09-10 baseline was only correct by accident — nothing had
-# been launched from xon in that session.
-#
-# So: keep xon itself plus the WebView2 group, and never descend through a
-# non-member. WebView2's utility/gpu/renderer grandchildren are all
-# `msedgewebview2`, so the recursion depth the metric needs is unaffected.
-$groupNames = @($procName, 'msedgewebview2', 'crashpad_handler')
+# Pure Win32 native xon runs in a single process (no WebView2 group).
+# xon is a launcher: apps started from it are direct children that outlive xon,
+# so Get-Tree only keeps $groupNames members and never descends through others.
+$groupNames = @($procName)
 
 $appVersion = "unknown"
-$versionFile = Join-Path $root "src-tauri/tauri.conf.json"
-if (Test-Path $versionFile) {
+$cargoFile = Join-Path $root "Cargo.toml"
+if (Test-Path $cargoFile) {
     try {
-        $appVersion = (Get-Content $versionFile -Raw | ConvertFrom-Json).version
+        $m = [regex]::Match((Get-Content $cargoFile -Raw), '(?m)^version\s*=\s*"([^"]+)"')
+        if ($m.Success) { $appVersion = $m.Groups[1].Value }
     } catch { }
 }
 
@@ -491,9 +490,16 @@ if (-not $SkipIdle) {
     Write-Host "  settling $SettleSeconds s, then sampling ${IdleSeconds}s idle ... " -NoNewline
     Start-Sleep -Seconds $SettleSeconds
 
-    $procs = Get-Process -Name $procName -ErrorAction SilentlyContinue
-    if ($procs) {
-        $main = $procs | Sort-Object -Property WorkingSet64 -Descending | Select-Object -First 1
+    # Prefer the exact instance under test so another xon.exe on the machine is never measured.
+    $main = $null
+    if ($script:xonProc -and -not $script:xonProc.HasExited) {
+        $main = Get-Process -Id $script:xonProc.Id -ErrorAction SilentlyContinue
+    }
+    if (-not $main) {
+        $procs = Get-Process -Name $procName -ErrorAction SilentlyContinue
+        if ($procs) { $main = $procs | Sort-Object -Property WorkingSet64 -Descending | Select-Object -First 1 }
+    }
+    if ($main) {
         $tree = Get-Tree $main.Id
         $procCount = $tree.Count
         $cpuBefore = ($tree | Measure-Object -Property CPU -Sum).Sum
@@ -566,7 +572,7 @@ $rows = [ordered]@{
     "Memory, idle (private)"         = if ($memPrivateMb) { "{0:N1} MB" -f $memPrivateMb } else { "n/a" }
     "Memory, idle (working set)"     = if ($memMb) { "{0:N1} MB" -f $memMb } else { "n/a" }
     "CPU while idle"                 = if ($idleCpuPct -ne $null) { "{0:N2} %" -f $idleCpuPct } else { "n/a" }
-    "Installer size"                 = if ($sizeMb) { "{0:N2} MB" -f $sizeMb } else { "n/a" }
+    "Executable size"                = if ($sizeMb) { "{0:N2} MB" -f $sizeMb } else { "n/a" }
 }
 
 $table = @()
@@ -600,15 +606,14 @@ if ($ts) {
     $report += "- typing (ms, sorted): $($ts.all)"
     $report += "  - min $($ts.min.ToString('F1')) / mean $($ts.mean.ToString('F1')) / max $($ts.max.ToString('F1'))"
 }
-$report += "- process group: $procCount process(es) — full tree, recursive"
+$report += "- process group: $procCount process(es) — native single-process launcher"
 if ($treeDetail) {
     $report += ""
     $report += "## Process breakdown at idle"
     $report += ""
     $report += $treeDetail
 }
-$report += "- installer measured: $sizeLabel (distribution artifact; excludes the"
-$report += "  WebView2 runtime, which Windows already provides)"
+$report += "- executable measured: $sizeLabel (single native binary, no bundled runtime)"
 $report += ""
 $report += "Reproduce with: pwsh -File benchmarks/bench.ps1"
 $report += "See benchmarks/README.md for what each metric does and does not capture."

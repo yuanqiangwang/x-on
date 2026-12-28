@@ -907,8 +907,10 @@ impl App {
             self.visible = false;
             self.trace("hide", "");
             self.reset_view_state(hwnd);
+            self.icon_pixels.clear();
             if let Some(r) = self.renderer.as_mut() {
                 r.release_buffer();
+                r.clear_bitmaps();
             }
         }
     }
@@ -2086,7 +2088,13 @@ fn main() {
         let class_w = wide(WINDOW_CLASS);
         let window_title = std::env::var("XON_WINDOW_TITLE").unwrap_or_else(|_| WINDOW_TITLE.to_string());
         let title_w = wide(&window_title);
-        let mutex_w = wide(MUTEX_NAME);
+        // Test-only override so automated benchmarks/tests never collide with an interactive instance.
+        let mutex_name = if std::env::var_os("XON_TEST_HOOKS").is_some() {
+            std::env::var("XON_MUTEX_NAME").unwrap_or_else(|_| MUTEX_NAME.to_string())
+        } else {
+            MUTEX_NAME.to_string()
+        };
+        let mutex_w = wide(&mutex_name);
         let mutex = match CreateMutexW(None, true, PCWSTR(mutex_w.as_ptr())) {
             Ok(h) => h,
             Err(_) => return,

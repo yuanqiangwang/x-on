@@ -1,8 +1,4 @@
-node_modules/
-dist/
 /target/
-src-tauri/target/
-src-tauri/gen/
 *.log
 
 # Quarto 渲染 README 生成的 HTML 产物
@@ -12,4 +8,5 @@ README_files/
 CODEBUDDY.md
 
 # WorkBuddy 的项目记忆与诊断留痕（非源码）
+.workbuddy/
 .workbuddy-ai/
