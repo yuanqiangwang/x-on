@@ -1,10 +1,6 @@
 <div align="center">
 
-  <a href="https://github.com/yuanqiangwang/x-on">
-    <img src="https://raw.githubusercontent.com/yuanqiangwang/x-on/main/docs/assets/logo.png" alt="xon Logo" width="100" height="100" onError="this.style.display='none'">
-  </a>
-
-  <h1 align="center"><span style="color:#3b82f6">x</span><span style="color:#ef4444">on</span></h1>
+  <h1 align="center">xon</h1>
 
   <p align="center">
     <strong>面向中文环境的 Windows 应用启动器 —— 专注拼音搜索，按键即达。</strong>
