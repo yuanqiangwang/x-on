@@ -79,7 +79,7 @@ pnpm tauri build    # 发布构建
 
 ## 配置
 
-配置文件位于 `%APPDATA%\com.xon.launcher\settings.json`，`font`、`resultRows`、`theme`、`colors` 修改后即时生效，`accelerator` 重启生效：
+配置文件位于 `%APPDATA%\com.xon.launcher\settings.json`，`font`、`resultRows`、`sources`、`theme`、`colors` 修改后即时生效，`accelerator` 重启生效：
 
 ```jsonc
 {
@@ -87,6 +87,13 @@ pnpm tauri build    # 发布构建
   "autostart": true,           // 开机自启
   "font": "JetBrains Mono NF", // 界面字体
   "resultRows": 6,             // 最大结果行数
+  "sources": {                 // 数据源开关，默认只开开始菜单快捷方式
+    "startMenu": true,         // 开始菜单快捷方式
+    "portable": false,         // 便携应用（apps.json）
+    "system": false,           // 系统功能（ms-settings 等）
+    "store": false,            // Microsoft Store / UWP 应用
+    "path": false              // PATH 命令（管理工具与英文别名）
+  },
   "theme": "auto",             // auto / light / dark
   "colors": { "accent": "#ff7a45" }
 }
@@ -96,6 +103,10 @@ pnpm tauri build    # 发布构建
 
 便携应用清单位于同目录 `apps.json`，通过托盘菜单「添加便携应用」维护。
 
+
+## 友链
+
+- [LINUX DO](https://linux.do) — 本项目在 LINUX DO 社区发布与交流
 
 ## 许可
 
