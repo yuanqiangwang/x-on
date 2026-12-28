@@ -185,6 +185,12 @@ pub fn frecency_weight(u: &UsageEntry, now_ms: i64) -> f64 {
     score * ((u.count as f64) + 1.0).log2()
 }
 
+/// Descending frecency comparison. Shared by `frequent()` and the tie-break in
+/// `search()` so both expose the same personal-order key (ADR 0002).
+fn weight_cmp(a: f64, b: f64) -> std::cmp::Ordering {
+    b.partial_cmp(&a).unwrap_or(std::cmp::Ordering::Equal)
+}
+
 #[derive(Clone, Debug)]
 struct ScoredFields {
     tier: u32,
@@ -257,7 +263,7 @@ impl AppMatcher {
         self.ranked.sort_by(|&i, &j| {
             let wa = weights.get(&self.apps[i].launch_path).copied().unwrap_or(0.0);
             let wb = weights.get(&self.apps[j].launch_path).copied().unwrap_or(0.0);
-            wb.partial_cmp(&wa).unwrap_or(std::cmp::Ordering::Equal)
+            weight_cmp(wa, wb)
         });
     }
 
@@ -305,7 +311,7 @@ impl AppMatcher {
             family(x.1)
                 .cmp(&family(y.1))
                 .then(x.2.cmp(&y.2))
-                .then(y.3.partial_cmp(&x.3).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| weight_cmp(x.3, y.3))
                 .then(x.1.cmp(&y.1))
         });
         pool.into_iter().map(|r| r.0).collect()
@@ -522,5 +528,87 @@ mod tests {
         assert!(names(&m, "dd").contains(&"Docker Desktop".to_string()));
         assert!(names(&m, "dd").contains(&"钉钉".to_string()));
         assert_eq!(names(&m, "gc"), vec!["Google Chrome"]);
+    }
+
+    fn usage_map(entries: &[(&str, u32, i64)]) -> HashMap<String, UsageEntry> {
+        entries
+            .iter()
+            .map(|(p, count, last_used)| ((*p).to_string(), UsageEntry { count: *count, last_used: *last_used }))
+            .collect()
+    }
+
+    #[test]
+    fn usage_never_displaces_exact_prefix_or_full_pinyin_tiers() {
+        let now = 1_000_000_000_000i64;
+        let huge = 10_000u32;
+
+        // tier 1 (exact) must beat high-weight tier 2 / tier 3 hits.
+        let mut m = AppMatcher::new();
+        m.index(vec![app("ding"), app("dingding"), app("钉钉")]);
+        m.set_usage_map(
+            &usage_map(&[("dingding", huge, now), ("钉钉", huge, now)]),
+            now,
+        );
+        assert_eq!(names(&m, "ding"), vec!["ding", "dingding", "钉钉"]);
+
+        // tier 2 (name prefix) must beat a high-weight tier 3 (full pinyin prefix) hit.
+        let mut m2 = AppMatcher::new();
+        m2.index(vec![app("dingbot"), app("钉钉")]);
+        m2.set_usage_map(&usage_map(&[("钉钉", huge, now)]), now);
+        assert_eq!(names(&m2, "ding"), vec!["dingbot", "钉钉"]);
+
+        // tier 3 must beat a high-weight tier 4 (word initials) hit.
+        let mut m3 = AppMatcher::new();
+        m3.index(vec![app("钉钉"), app("Delta India")]);
+        m3.set_usage_map(&usage_map(&[("Delta India", huge, now)]), now);
+        assert_eq!(names(&m3, "di"), vec!["钉钉", "Delta India"]);
+    }
+
+    #[test]
+    fn same_family_and_len_is_decided_by_frecency() {
+        let now = 1_000_000_000_000i64;
+        let mut m = AppMatcher::new();
+        m.index(vec![app("Docker Desktop"), app("钉钉")]);
+
+        // No usage: tier 4 still precedes tier 5 on the shared abbreviation family.
+        assert_eq!(names(&m, "dd"), vec!["Docker Desktop", "钉钉"]);
+
+        // Same family + same len: frecency decides, regardless of tier.
+        m.set_usage_map(
+            &usage_map(&[("Docker Desktop", 5, now), ("钉钉", 150, now)]),
+            now,
+        );
+        assert_eq!(names(&m, "dd"), vec!["钉钉", "Docker Desktop"]);
+
+        m.set_usage_map(
+            &usage_map(&[("Docker Desktop", 150, now), ("钉钉", 5, now)]),
+            now,
+        );
+        assert_eq!(names(&m, "dd"), vec!["Docker Desktop", "钉钉"]);
+    }
+
+    #[test]
+    fn frequent_and_search_share_the_frecency_key() {
+        let now = 1_000_000_000_000i64;
+        let mut m = AppMatcher::new();
+        m.index(vec![app("Docker Desktop"), app("钉钉")]);
+
+        let frequent_names = |m: &AppMatcher| -> Vec<String> {
+            m.frequent(2).into_iter().map(|i| m.apps()[i].name.clone()).collect()
+        };
+
+        m.set_usage_map(
+            &usage_map(&[("Docker Desktop", 150, now), ("钉钉", 5, now)]),
+            now,
+        );
+        assert_eq!(names(&m, "dd"), vec!["Docker Desktop", "钉钉"]);
+        assert_eq!(frequent_names(&m), vec!["Docker Desktop", "钉钉"]);
+
+        m.set_usage_map(
+            &usage_map(&[("Docker Desktop", 5, now), ("钉钉", 150, now)]),
+            now,
+        );
+        assert_eq!(names(&m, "dd"), vec!["钉钉", "Docker Desktop"]);
+        assert_eq!(frequent_names(&m), vec!["钉钉", "Docker Desktop"]);
     }
 }
