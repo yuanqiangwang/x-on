@@ -25,39 +25,11 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 use crate::edit::{floor_boundary, EditBuffer};
-use crate::layout::{
+use xon_core::layout::{
     footer_text_y, px, row_rect, ICON_SLOT_DIP, INPUT_RIGHT, INPUT_X, LIST_TOP, ROW_H, WIN_W,
 };
 use xon_core::theme::ResolvedColors;
-
-#[derive(Clone, Debug)]
-pub enum AvatarSpec {
-    Emoji(String),
-    Icon(String),
-    Letter(String),
-}
-
-#[derive(Clone, Debug)]
-pub struct RowView {
-    pub idx: usize,
-    pub name: String,
-    pub sub: Option<String>,
-    pub sub_current: bool,
-    pub selected: bool,
-    pub hover: bool,
-    pub avatar: Option<AvatarSpec>,
-    pub is_note: bool,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct FooterView {
-    pub show_list: bool,
-    pub no_hits: bool,
-    pub in_slash: bool,
-    pub active_cmd: bool,
-    pub has_valid_selection: bool,
-    pub browsing: bool,
-}
+use xon_core::view::{AvatarSpec, FooterView, ViewRow};
 
 struct Fonts {
     input: HFONT,
@@ -612,7 +584,7 @@ impl Renderer {
         &mut self,
         hwnd: HWND,
         edit: &EditBuffer,
-        rows: &[RowView],
+        rows: &[ViewRow],
         show_list: bool,
         footer: &FooterView,
         icons: &HashMap<String, (Vec<u8>, u32, u32)>,

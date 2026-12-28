@@ -2,7 +2,6 @@
 
 mod edit;
 mod emoji_assets;
-mod layout;
 mod render;
 mod tray;
 
@@ -72,8 +71,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use edit::EditBuffer;
-use layout::{logical_height, CHROME_H, INPUT_RIGHT, INPUT_X};
-use render::{AvatarSpec, FooterView, Renderer, RowView};
+use xon_core::layout::{self, logical_height, CHROME_H, INPUT_RIGHT, INPUT_X};
+use xon_core::view::{derive_view, ViewAction as RowAction, ViewParams, ViewState};
+use render::Renderer;
 use tray::{MenuItem, Tray};
 
 const WINDOW_CLASS: &str = "XonNativeWindow";
@@ -93,14 +93,6 @@ const REMOVE_PORTABLE_BASE: usize = 2000;
 const MAX_ICON_TRIES: u32 = 3;
 
 type IconQueue = Arc<(Mutex<VecDeque<(String, Option<String>, u32)>>, Condvar)>;
-
-#[derive(Clone)]
-enum RowAction {
-    Launch(xon_core::AppInfo),
-    Command(usize),
-    Option(String),
-    None,
-}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -194,16 +186,9 @@ struct App {
     applied_sources: xon_core::config::SourcesConfig,
 
     edit: EditBuffer,
-    active_cmd: Option<String>,
+    view: ViewState,
     browsing: bool,
     selected: i32,
-    row_count: usize,
-    show_list: bool,
-    no_hits: bool,
-    filtered: Vec<usize>,
-    opt_values: Vec<String>,
-    row_views: Vec<RowView>,
-    row_actions: Vec<RowAction>,
     hover_row: Option<usize>,
 
     icon_pixels: HashMap<String, (Vec<u8>, u32, u32)>,
@@ -258,16 +243,9 @@ impl App {
             theme_module,
             commands: xon_core::slash::build_commands(),
             edit: EditBuffer::new(),
-            active_cmd: None,
+            view: ViewState::default(),
             browsing: false,
             selected: 0,
-            row_count: 0,
-            show_list: false,
-            no_hits: false,
-            filtered: Vec::new(),
-            opt_values: Vec::new(),
-            row_views: Vec::new(),
-            row_actions: Vec::new(),
             hover_row: None,
             icon_pixels: HashMap::new(),
             icon_tries: HashMap::new(),
@@ -351,18 +329,28 @@ impl App {
         self.matcher.set_usage_map(&usage.entries, xon_core::usage::now_ms());
     }
 
+    fn build_view(&self, raw: &str) -> ViewState {
+        let is_current = |v: &str| self.theme_module.is_option_current(v);
+        let has_icon = |p: &str| self.icon_pixels.contains_key(p);
+        derive_view(&ViewParams {
+            query: raw,
+            selected: self.selected,
+            browsing: self.browsing,
+            active_cmd: self.view.active_cmd.as_deref(),
+            hover_row: self.hover_row,
+            max_rows: self.max_rows(),
+            commands: &self.commands,
+            matcher: &self.matcher,
+            is_option_current: &is_current,
+            has_icon: &has_icon,
+        })
+    }
+
     fn reset_view_state(&mut self, hwnd: HWND) {
         self.edit.reset();
-        self.active_cmd = None;
+        self.view = ViewState::default();
         self.browsing = false;
         self.selected = 0;
-        self.row_count = 0;
-        self.show_list = false;
-        self.no_hits = false;
-        self.filtered.clear();
-        self.opt_values.clear();
-        self.row_views.clear();
-        self.row_actions.clear();
         self.hover_row = None;
         self.mouse_down_row = None;
         self.theme_module.preview(None);
@@ -374,179 +362,32 @@ impl App {
 
     fn recompute(&mut self, hwnd: HWND) {
         let raw = self.query_string();
-        let slash_owned: Option<String> = raw.strip_prefix('/').map(str::to_string);
-
-        if let Some(ac) = &self.active_cmd {
-            let still = slash_owned.as_deref().is_some_and(|s| s.starts_with(ac.as_str()));
-            if !still {
-                self.active_cmd = None;
-            }
-        }
-
-        self.row_views.clear();
-        self.row_actions.clear();
-        self.opt_values.clear();
-        self.filtered.clear();
-
-        let max_rows = self.max_rows();
-        let show_list;
-        let mut no_hits = false;
-        let row_count: usize;
-
-        if let Some(sl) = &slash_owned {
-            show_list = true;
-            if let Some(ac_name) = self.active_cmd.clone() {
-                if let Some(ci) = self.commands.iter().position(|c| c.name == ac_name) {
-                    let q = &sl[ac_name.len()..];
-                    let opts: Vec<xon_core::slash::CommandOption> =
-                        xon_core::slash::filter_options(&self.commands[ci].options, q)
-                            .into_iter()
-                            .cloned()
-                            .collect();
-                    row_count = opts.len();
-                    for (i, o) in opts.iter().enumerate() {
-                        let is_cur = self.theme_module.is_option_current(&o.value);
-                        let sub = if is_cur { format!("当前 · {}", o.hint) } else { o.hint.clone() };
-                        self.row_views.push(RowView {
-                            idx: i,
-                            name: o.display_label().to_string(),
-                            sub: Some(sub),
-                            sub_current: is_cur,
-                            selected: self.selected == i as i32,
-                            hover: self.hover_row == Some(i),
-                            avatar: Some(AvatarSpec::Emoji(o.emoji.clone())),
-                            is_note: false,
-                        });
-                        self.opt_values.push(o.value.clone());
-                        self.row_actions.push(RowAction::Option(o.value.clone()));
-                    }
-                    if row_count == 0 {
-                        let labels: Vec<&str> = self.commands[ci].options.iter().map(|o| o.display_label()).collect();
-                        self.push_note(&format!("无匹配 · 可选 {}", labels.join(" / ")));
-                    }
-                } else {
-                    row_count = 0;
-                    self.push_note("无此指令 · 退格查看全部指令");
-                }
-            } else {
-                let found = xon_core::slash::filter_commands(&self.commands, sl);
-                let ordered: Vec<(usize, &str, &str, &str)> = found
-                    .iter()
-                    .take(max_rows)
-                    .filter_map(|fc| {
-                        self.commands
-                            .iter()
-                            .enumerate()
-                            .find(|(_, c)| c.name == fc.name)
-                            .map(|(i, c)| (i, c.name, c.hint, c.emoji))
-                    })
-                    .collect();
-                self.selected = if sl.is_empty() { -1 } else { self.selected.max(0) };
-                row_count = ordered.len();
-                for (i, (ci, name, hint, emoji)) in ordered.iter().enumerate() {
-                    self.row_views.push(RowView {
-                        idx: i,
-                        name: format!("/{name}"),
-                        sub: Some((*hint).to_string()),
-                        sub_current: false,
-                        selected: self.selected == i as i32,
-                        hover: self.hover_row == Some(i),
-                        avatar: Some(AvatarSpec::Emoji((*emoji).to_string())),
-                        is_note: false,
-                    });
-                    self.row_actions.push(RowAction::Command(*ci));
-                }
-                if row_count == 0 {
-                    self.push_note("无此指令 · 退格查看全部指令");
-                }
-            }
-        } else {
-            let query = raw.trim();
-            self.filtered = if !query.is_empty() {
-                self.matcher.search(&raw).into_iter().take(max_rows).collect()
-            } else if self.browsing {
-                self.matcher.frequent(max_rows)
-            } else {
-                Vec::new()
-            };
-
-            if self.selected < 0 || self.selected >= self.filtered.len() as i32 {
-                self.selected = (self.filtered.len() as i32 - 1).max(0);
-            }
-            show_list = !query.is_empty() || self.browsing;
-            no_hits = show_list && self.filtered.is_empty();
-
-            // Decode cached icons before building row views so cached icons render immediately
+        let mut state = self.build_view(&raw);
+        if !state.filtered.is_empty() {
+            // Decode cached icons before the final row build so cached icons render immediately
             // instead of staying on Letter avatars until an unrelated refresh.
-            self.decode_visible_cached_icons();
-            for (i, &ai) in self.filtered.iter().enumerate() {
-                let app = self.matcher.apps()[ai].clone();
-                let avatar = if let Some(e) = xon_core::system::system_emoji(&app.launch_path) {
-                    AvatarSpec::Emoji(e.to_string())
-                } else if self.icon_pixels.contains_key(&app.launch_path) {
-                    AvatarSpec::Icon(app.launch_path.clone())
-                } else {
-                    AvatarSpec::Letter(app.name.trim().chars().next().unwrap_or('?').to_uppercase().to_string())
-                };
-                self.row_views.push(RowView {
-                    idx: i,
-                    name: app.name.clone(),
-                    sub: app_subtitle(&app),
-                    sub_current: false,
-                    selected: self.selected == i as i32,
-                    hover: self.hover_row == Some(i),
-                    avatar: Some(avatar),
-                    is_note: false,
-                });
-                self.row_actions.push(RowAction::Launch(app));
-            }
-            if no_hits {
-                let msg = if !query.is_empty() {
-                    "无匹配 · 试试拼音首字母或缩短关键词"
-                } else {
-                    "暂无条目 · 用托盘菜单添加便携应用"
-                };
-                self.push_note(msg);
-            }
-            row_count = self.filtered.len();
+            let filtered = state.filtered.clone();
+            self.decode_visible_cached_icons(&filtered);
+            state = self.build_view(&raw);
         }
-
-        self.row_count = row_count;
-        self.no_hits = no_hits;
-        self.show_list = show_list;
-
-        let new_h = logical_height(show_list, self.row_views.len());
-        if (new_h - self.logical_h).abs() > 0.01 {
-            self.logical_h = new_h;
+        self.selected = state.selected;
+        if (state.target_height - self.logical_h).abs() > 0.01 {
+            self.logical_h = state.target_height;
             self.resize_window(hwnd);
         }
-
+        self.view = state;
         self.sync_preview();
         self.request_missing_icons();
         self.draw(hwnd);
         self.trace_view_state();
     }
 
-    fn push_note(&mut self, text: &str) {
-        self.row_views.push(RowView {
-            idx: 0,
-            name: text.to_string(),
-            sub: None,
-            sub_current: false,
-            selected: false,
-            hover: false,
-            avatar: None,
-            is_note: true,
-        });
-        self.row_actions.push(RowAction::None);
-    }
-
     fn sync_preview(&mut self) {
-        let choice = if self.active_cmd.is_some() && self.selected >= 0 && (self.selected as usize) < self.opt_values.len() {
-            self.theme_module.choice_for_option_value(&self.opt_values[self.selected as usize])
-        } else {
-            None
-        };
+        let choice = self
+            .view
+            .preview_target
+            .as_deref()
+            .and_then(|v| self.theme_module.choice_for_option_value(v));
         if let Some(app) = self.theme_module.preview(choice) {
             self.apply_appearance(&app);
         }
@@ -557,11 +398,7 @@ impl App {
             return;
         }
         self.selected = i;
-        for (j, rv) in self.row_views.iter_mut().enumerate() {
-            if !rv.is_note {
-                rv.selected = (j as i32) == i;
-            }
-        }
+        self.view.select(i);
         self.sync_preview();
         self.draw(hwnd);
         self.trace_view_state();
@@ -571,24 +408,24 @@ impl App {
         if self.trace_path.is_none() {
             return;
         }
-        let names: Vec<&str> = self.row_views.iter().take(10).map(|r| r.name.as_str()).collect();
+        let names: Vec<&str> = self.view.rows.iter().take(10).map(|r| r.name.as_str()).collect();
         self.trace(
             "view",
             &format!(
                 "sel={} rows={} list={} cmd={} names={}",
                 self.selected,
-                self.row_count,
-                self.show_list as u8,
-                self.active_cmd.as_deref().unwrap_or(""),
+                self.view.row_count,
+                self.view.show_list as u8,
+                self.view.active_cmd.as_deref().unwrap_or(""),
                 names.join("|")
             ),
         );
     }
 
-    fn decode_visible_cached_icons(&mut self) {
+    fn decode_visible_cached_icons(&mut self, filtered: &[usize]) {
         let target_px = self.icon_target_px.load(std::sync::atomic::Ordering::Relaxed).max(16);
         let mut upgrade: Vec<(String, Option<String>, u32)> = Vec::new();
-        for &ai in &self.filtered {
+        for &ai in filtered {
             let app = &self.matcher.apps()[ai];
             let p = &app.launch_path;
             if xon_core::is_system_uri(p) {
@@ -633,7 +470,7 @@ impl App {
 
     fn request_missing_icons(&mut self) {
         let mut batch = Vec::new();
-        for &ai in &self.filtered {
+        for &ai in &self.view.filtered {
             let app = &self.matcher.apps()[ai];
             let p = &app.launch_path;
             if xon_core::is_system_uri(p)
@@ -743,13 +580,7 @@ impl App {
         self.cfg.colors = self.theme_module.committed_colors().clone();
         self.apply_appearance(&self.theme_module.appearance());
         match res {
-            Ok(()) => {
-                if self.active_cmd.is_some() {
-                    self.recompute(hwnd);
-                } else {
-                    self.recompute(hwnd);
-                }
-            }
+            Ok(()) => self.recompute(hwnd),
             Err(e) => {
                 self.trace("theme_commit_err", &e.replace('"', "'"));
                 self.recompute(hwnd);
@@ -758,17 +589,17 @@ impl App {
     }
 
     fn activate(&mut self, i: i32, admin: bool, hwnd: HWND) {
-        if i < 0 || i as usize >= self.row_count {
+        if i < 0 || i as usize >= self.view.row_count {
             return;
         }
-        let Some(action) = self.row_actions.get(i as usize).cloned() else { return };
+        let Some(action) = self.view.rows.get(i as usize).map(|r| r.action.clone()) else { return };
         match action {
             RowAction::Launch(a) => self.launch(hwnd, &a, admin),
             RowAction::Command(ci) => {
                 let Some(cmd) = self.commands.get(ci) else { return };
                 if cmd.has_options() {
                     let input = format!("/{}", cmd.name);
-                    self.active_cmd = Some(cmd.name.to_string());
+                    self.view.active_cmd = Some(cmd.name.to_string());
                     self.edit.reset();
                     self.edit.insert_str(&input);
                     self.selected = 0;
@@ -815,16 +646,15 @@ impl App {
                 Err(e) => self.trace("render_init_err", &format!("{e:?}")),
             }
         }
-        let footer = FooterView {
-            show_list: self.show_list,
-            no_hits: self.no_hits,
-            in_slash: self.query_string().starts_with('/'),
-            active_cmd: self.active_cmd.is_some(),
-            has_valid_selection: self.row_count > 0 && self.selected >= 0 && (self.selected as usize) < self.row_count,
-            browsing: self.browsing,
-        };
         if let Some(r) = self.renderer.as_mut() {
-            if let Err(e) = r.render(hwnd, &self.edit, &self.row_views, self.show_list, &footer, &self.icon_pixels) {
+            if let Err(e) = r.render(
+                hwnd,
+                &self.edit,
+                &self.view.rows,
+                self.view.show_list,
+                &self.view.footer,
+                &self.icon_pixels,
+            ) {
                 self.trace("render_err", &format!("{e:?}"));
             }
         }
@@ -932,7 +762,7 @@ impl App {
     }
 
     fn show_context_menu(&mut self, hwnd: HWND, row: usize, x: i32, y: i32) {
-        let Some(RowAction::Launch(app)) = self.row_actions.get(row).cloned() else { return };
+        let Some(RowAction::Launch(app)) = self.view.rows.get(row).map(|r| r.action.clone()) else { return };
         let location = reveal_path(&app.launch_path);
         let Some(location) = location else { return };
         self.set_active(row as i32, hwnd);
@@ -1068,27 +898,6 @@ impl App {
         } else {
             self.draw(hwnd);
         }
-    }
-}
-
-fn app_subtitle(a: &xon_core::AppInfo) -> Option<String> {
-    let fold = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect() };
-    let name_f = fold(&a.name);
-    let native = a
-        .aliases
-        .iter()
-        .map(|s| s.trim())
-        .find(|s| !s.is_empty() && fold(s) != name_f)
-        .unwrap_or("");
-    let comment = a.comment.as_deref().unwrap_or("").trim();
-    if !native.is_empty() && !comment.is_empty() {
-        Some(format!("{native} · {comment}"))
-    } else if !native.is_empty() {
-        Some(native.to_string())
-    } else if !comment.is_empty() {
-        Some(comment.to_string())
-    } else {
-        None
     }
 }
 
@@ -1302,11 +1111,11 @@ fn mouse_dip(state: &App, lparam: LPARAM) -> (f32, f32) {
 }
 
 fn hit_row(state: &App, ly: f32) -> Option<usize> {
-    if !state.show_list {
+    if !state.view.show_list {
         return None;
     }
     let r = layout::row_index_at(ly)?;
-    if r < state.row_actions.len() && r < state.row_count {
+    if r < state.view.rows.len() && r < state.view.row_count {
         Some(r)
     } else {
         None
@@ -1345,7 +1154,7 @@ unsafe fn handle_key_down(hwnd: HWND, state: &mut App, vk: u32, msg: u32, wparam
                 (vk - VK_NUMPAD0.0 as u32) as usize
             };
             let idx = if digit == 0 { 9 } else { digit - 1 };
-            if (idx as i32) < state.row_count as i32 {
+            if (idx as i32) < state.view.row_count as i32 {
                 state.activate(idx as i32, false, hwnd);
             }
             return Some(LRESULT(0));
@@ -1396,7 +1205,7 @@ unsafe fn handle_key_down(hwnd: HWND, state: &mut App, vk: u32, msg: u32, wparam
         return None;
     }
 
-    let n = state.row_count as i32;
+    let n = state.view.row_count as i32;
     let handled = match vk {
         x if x == VK_UP.0 as u32 => {
             if n > 0 {
@@ -1442,8 +1251,8 @@ unsafe fn handle_key_down(hwnd: HWND, state: &mut App, vk: u32, msg: u32, wparam
             true
         }
         x if x == VK_ESCAPE.0 as u32 => {
-            if state.active_cmd.is_some() {
-                state.active_cmd = None;
+            if state.view.active_cmd.is_some() {
+                state.view.active_cmd = None;
                 state.selected = 0;
                 state.recompute(hwnd);
             } else if state.browsing {
@@ -1743,7 +1552,7 @@ unsafe extern "system" fn wnd_proc(
                 let hover = hit_row(state, ly);
                 if hover != state.hover_row {
                     state.hover_row = hover;
-                    for (i, rv) in state.row_views.iter_mut().enumerate() {
+                    for (i, rv) in state.view.rows.iter_mut().enumerate() {
                         if !rv.is_note { rv.hover = hover == Some(i); }
                     }
                 }
@@ -2258,23 +2067,6 @@ mod tests {
         assert_eq!(parse_accelerator("Alt+F12").unwrap().1, 123);
         assert!(parse_accelerator("Bogus+Space").is_none());
         assert!(parse_accelerator("").is_none());
-    }
-
-    #[test]
-    fn subtitle_skips_duplicate_alias_and_joins_comment() {
-        let mut a = xon_core::AppInfo {
-            name: "控制面板".into(),
-            comment: Some("系统".into()),
-            launch_path: "::{x}".into(),
-            target_path: "".into(),
-            icon: None,
-            aliases: vec!["控制 面板".into(), "Control Panel".into()],
-        };
-        assert_eq!(app_subtitle(&a).as_deref(), Some("Control Panel · 系统"));
-        a.aliases = vec!["控制面板".into()];
-        assert_eq!(app_subtitle(&a).as_deref(), Some("系统"));
-        a.comment = None;
-        assert_eq!(app_subtitle(&a), None);
     }
 
     #[test]

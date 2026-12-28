@@ -10,6 +10,7 @@ pub mod config;
 pub mod icon_cache;
 pub mod icons;
 pub mod indexer;
+pub mod layout;
 pub mod matcher;
 pub mod palettes;
 pub mod pinyin;
@@ -19,6 +20,7 @@ pub mod store;
 pub mod system;
 pub mod theme;
 pub mod usage;
+pub mod view;
 pub mod watch;
 
 use serde::{Deserialize, Serialize};
