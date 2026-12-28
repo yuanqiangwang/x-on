@@ -1,5 +1,5 @@
 [workspace]
-members = ["."]
+members = [".", "core"]
 default-members = ["."]
 exclude = ["src-tauri"]
 resolver = "2"
@@ -7,7 +7,8 @@ resolver = "2"
 [package]
 name = "xon"
 version = "0.10.0"
-description = "Xon — native Win32 prototype (Step 1 of Tauri migration)"
+description = "Xon — 纯粹的 Windows 启动器（原生 Win32 版）"
+authors = ["游游先生"]
 edition = "2021"
 license = "MIT"
 
@@ -16,30 +17,37 @@ name = "xon-native"
 path = "src-native/main.rs"
 
 [dependencies]
+xon-core = { path = "core" }
 windows = { version = "0.61.3", features = [
     "Win32_Foundation",
     "Win32_Security",
-    "Win32_Graphics_Direct2D",
+    "Win32_Storage_FileSystem",
     "Win32_Graphics_Direct2D_Common",
-    "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
-    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_TextServices",
     "Win32_UI_WindowsAndMessaging",
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 json5 = "0.4"
-windows-numerics = "0.2"
+
+[build-dependencies]
+embed-resource = "3"
 
 [profile.release]
 panic = "abort"
@@ -47,3 +55,4 @@ codegen-units = 1
 lto = true
 opt-level = "s"
 strip = true
+
