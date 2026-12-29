@@ -1008,13 +1008,9 @@ impl App {
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y + rise, pw, ph, SWP_NOACTIVATE);
             self.visible = true;
             let _ = ShowWindow(hwnd, SW_SHOW);
-            // Push the first ULW frame BEFORE mounting Acrylic: a never-presented layered
-            // window has no layered surface in DWM yet, and its first UpdateLayeredWindow
-            // recreates the layered visual and drops a backdrop mounted beforehand (which
-            // made only the very first wake after process launch stay opaque).
-            self.draw(hwnd);
-            // Re-apply material on the now-visible window with a live ULW surface while
-            // window_alpha is still 0: SW_HIDE detaches Acrylic, so toggle NONE->TRANSIENTWINDOW.
+            // Acrylic translucency lives in the premultiplied ULW frame itself; no DWM
+            // system backdrop is mounted, so every wake (including the first one after
+            // process start) composites per-pixel alpha directly over the desktop.
             let _ = self.apply_material_state(hwnd, true);
             force_foreground(hwnd);
             self.last_cursor = Some((pt.x, pt.y));

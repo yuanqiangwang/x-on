@@ -1,4 +1,11 @@
-//! Acrylic material application (DWM system backdrop) and environment fallback detection.
+//! Acrylic material application and environment fallback detection.
+//!
+//! The main window is `WS_EX_LAYERED` and presented through `UpdateLayeredWindow`, so Acrylic
+//! translucency is carried entirely by the premultiplied ULW frame's per-pixel alpha. DWM's
+//! system backdrop (`DWMWA_SYSTEMBACKDROP_TYPE`) is deliberately kept off for this window:
+//! on a layered window DWM does not sample the desktop behind it, it lays an opaque,
+//! wallpaper-independent Acrylic plate that our dark tint turns into a flat opaque panel,
+//! and whether that plate is attached differs between the first wake and later wakes.
 //!
 //! Only the main window uses this module; right-click / tray menus stay opaque.
 
@@ -6,8 +13,8 @@ use std::ffi::c_void;
 
 use windows::core::PCWSTR;
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmFlush, DwmIsCompositionEnabled, DwmSetWindowAttribute,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWM_SYSTEMBACKDROP_TYPE, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
+    DwmExtendFrameIntoClientArea, DwmIsCompositionEnabled, DwmSetWindowAttribute,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWM_SYSTEMBACKDROP_TYPE, DWMSBT_NONE,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
@@ -15,8 +22,8 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Accessibility::{HIGHCONTRASTW, HCF_HIGHCONTRASTON};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, IsWindowVisible, SystemParametersInfoW, SPI_GETHIGHCONTRAST,
-    SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SM_REMOTESESSION,
+    GetSystemMetrics, SystemParametersInfoW, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_ACTION,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SM_REMOTESESSION,
 };
 
 use xon_core::config::MaterialPref;
@@ -50,73 +57,40 @@ pub fn effective_material(pref: MaterialPref, reason: Option<&'static str>) -> M
     }
 }
 
-/// Backdrop attribute sequence for enabling Acrylic depending on window visibility.
-/// A hidden window just sets TRANSIENTWINDOW; a visible window toggles NONE -> TRANSIENTWINDOW
-/// because DWM unmounts a layered window's backdrop visual on SW_HIDE and ignores setting
-/// DWMWA_SYSTEMBACKDROP_TYPE to its already-cached value on the next ShowWindow.
-fn acrylic_backdrop_sequence(visible: bool) -> [DWM_SYSTEMBACKDROP_TYPE; 2] {
-    if visible {
-        [DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW]
-    } else {
-        [DWMSBT_TRANSIENTWINDOW, DWMSBT_TRANSIENTWINDOW]
-    }
+/// The system backdrop requested for the main ULW window: always `DWMSBT_NONE` for both
+/// materials. Translucency for Acrylic comes from the premultiplied ULW frame, not DWM's
+/// system backdrop (which on layered windows renders an opaque, wallpaper-independent plate).
+pub fn requested_system_backdrop(_acrylic: bool) -> DWM_SYSTEMBACKDROP_TYPE {
+    DWMSBT_NONE
 }
 
-/// Apply or remove the DWM system backdrop for the main window.
+/// Apply or remove the DWM system backdrop for the main window. For both materials this keeps
+/// the system backdrop off so the premultiplied ULW frame composites over the real desktop.
 /// `force_invalid_type` (test hook only) passes an invalid attribute ID to `DwmSetWindowAttribute`
 /// so the real OS API failure branch (`backdrop_api_failed`) can be exercised without mocks.
 pub fn apply_backdrop(hwnd: windows::Win32::Foundation::HWND, acrylic: bool, force_invalid_type: bool) -> windows::core::Result<()> {
     unsafe {
-        if acrylic {
-            if force_invalid_type {
-                let m = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
-                DwmExtendFrameIntoClientArea(hwnd, &m)?;
-                // Test hook: real DwmSetWindowAttribute OS failure with an unknown attribute ID.
-                let bad_attr = windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(9999);
-                let st = DWMSBT_TRANSIENTWINDOW;
-                return DwmSetWindowAttribute(
-                    hwnd,
-                    bad_attr,
-                    &st as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
-                    std::mem::size_of_val(&st) as u32,
-                );
-            }
-            let visible = IsWindowVisible(hwnd).as_bool();
-            let seq = acrylic_backdrop_sequence(visible);
-            let set_st = |st: DWM_SYSTEMBACKDROP_TYPE| {
-                DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_SYSTEMBACKDROP_TYPE,
-                    &st as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
-                    std::mem::size_of_val(&st) as u32,
-                )
-            };
-            set_st(seq[0])?;
-            if visible {
-                // Commit the DWMSBT_NONE removal in DWM before re-asserting TRANSIENTWINDOW.
-                // Without this flush both writes can land in one composition batch and DWM
-                // coalesces 3 -> 1 -> 3 into a no-op, leaving no backdrop visual mounted.
-                let _ = DwmFlush();
-            }
-            let m = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
-            DwmExtendFrameIntoClientArea(hwnd, &m)?;
-            set_st(seq[1])?;
-            if visible {
-                let _ = DwmFlush();
-            }
-            Ok(())
-        } else {
-            let st = DWMSBT_NONE;
-            DwmSetWindowAttribute(
+        if acrylic && force_invalid_type {
+            // Test hook: real DwmSetWindowAttribute OS failure with an unknown attribute ID.
+            let bad_attr = windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(9999);
+            let st = requested_system_backdrop(acrylic);
+            return DwmSetWindowAttribute(
                 hwnd,
-                DWMWA_SYSTEMBACKDROP_TYPE,
+                bad_attr,
                 &st as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
                 std::mem::size_of_val(&st) as u32,
-            )?;
-            let m = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 0, cyBottomHeight: 0 };
-            let _ = DwmExtendFrameIntoClientArea(hwnd, &m);
-            Ok(())
+            );
         }
+        let st = requested_system_backdrop(acrylic);
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &st as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
+            std::mem::size_of_val(&st) as u32,
+        )?;
+        let m = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 0, cyBottomHeight: 0 };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &m);
+        Ok(())
     }
 }
 
@@ -228,8 +202,8 @@ mod tests {
     }
 
     #[test]
-    fn visible_backdrop_sequence_toggles_none_then_transientwindow() {
-        assert_eq!(acrylic_backdrop_sequence(true), [DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW]);
-        assert_eq!(acrylic_backdrop_sequence(false), [DWMSBT_TRANSIENTWINDOW, DWMSBT_TRANSIENTWINDOW]);
+    fn acrylic_never_requests_dwm_system_backdrop_on_layered_window() {
+        assert_eq!(requested_system_backdrop(false), DWMSBT_NONE);
+        assert_eq!(requested_system_backdrop(true), DWMSBT_NONE);
     }
 }

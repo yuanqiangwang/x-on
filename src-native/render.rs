@@ -105,14 +105,12 @@ pub(crate) fn force_opaque_alpha(pixels: &mut [u32]) {
 }
 
 /// Named Acrylic tint alpha for the `bg` token (17 token definitions stay unchanged).
-/// `DWMSBT_TRANSIENTWINDOW` already applies DWM's own system tint (measured mapping a pure white
-/// backdrop to ~(146,146,146) and pure black to ~(54,54,54)), so our `bg` tint alpha multiplies
-/// an already-tinted backdrop rather than raw desktop pixels:
-/// - Dark 0.72: at 0.91 only ~4% of the desktop survived (white vs black swing ~8 RGB levels,
-///   visually indistinguishable from opaque). At 0.72 white/black swing is ~26 levels and colored
-///   wallpapers/windows produce clear frosted hue bleed while dark-theme `muted` stays legible.
-/// - Light 0.80: light `bg` tint is bright so dark text keeps high contrast over 0.80 while
-///   blurred wallpaper color still shows around ~20% of DWM's backdrop.
+/// The main window is a layered ULW window, so this tint composites directly over the real
+/// desktop behind it (DWM's system backdrop is kept off there):
+/// - Dark 0.72: ~28% of whatever is behind the window shows through, giving clear wallpaper /
+///   window color bleed while dark-theme text stays legible.
+/// - Light 0.80: light `bg` tint is bright so dark text keeps contrast while ~20% of the
+///   desktop still shows through.
 pub const ACRYLIC_BG_ALPHA_DARK: f32 = 0.72;
 pub const ACRYLIC_BG_ALPHA_LIGHT: f32 = 0.80;
 
