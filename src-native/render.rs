@@ -1127,7 +1127,7 @@ impl Renderer {
                     pw,
                     ph,
                     FontId::Input,
-                    "搜索应用…",
+                    "想到什么了？",
                     self.colors.muted,
                     D2D_RECT_F { left: INPUT_X, top: 12.0, right: INPUT_RIGHT, bottom: 44.0 },
                     HAlign::Left,
