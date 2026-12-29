@@ -452,6 +452,7 @@ impl App {
             is_option_current: &is_current,
             has_icon: &has_icon,
             acrylic_percent: self.acrylic_percent(),
+            snippets: None,
         })
     }
 
@@ -944,6 +945,7 @@ impl App {
                 self.run_command_action(action, hwnd);
             }
             RowAction::None => {}
+            RowAction::Snippet(_) => {}
         }
     }
 

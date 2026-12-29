@@ -8,6 +8,10 @@ use crate::config::MaterialPref;
 use crate::layout::logical_height;
 use crate::matcher::AppMatcher;
 use crate::slash::{filter_commands, filter_options, CommandAction, CommandDef};
+use crate::snippets::model::{Snippet, SnippetKind};
+use crate::snippets::search::{recent_snippets, search_snippets, SnippetFilter, SnippetHit};
+use crate::usage::UsageEntry;
+use std::collections::HashMap;
 use crate::system::system_emoji;
 use crate::AppInfo;
 
@@ -23,7 +27,22 @@ pub enum ViewAction {
     Launch(AppInfo),
     Command(usize),
     Option(CommandAction),
+    Snippet(SnippetRef),
     None,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnippetRef {
+    pub id: String,
+    pub kind: SnippetKind,
+}
+
+/// Snippet metadata view passed by the app when `snippets_enabled` is on.
+/// `None` in `ViewParams` means the zero-cost disabled path.
+pub struct SnippetContext<'a> {
+    pub entries: &'a [Snippet],
+    pub usage: &'a HashMap<String, UsageEntry>,
+    pub now_ms: i64,
 }
 
 /// One row of the result list. The display text and the action it triggers are
@@ -52,6 +71,12 @@ pub struct FooterView {
     /// True only while the Acrylic material row is selected under `/theme`:
     /// the footer then advertises that ←/→ adjusts the opacity preview.
     pub acrylic_adjust: bool,
+    /// True when the selected row is a snippet (footer shows paste/edit hints).
+    pub snippet_selected: bool,
+    /// In-window editor form mode (footer shows form key hints).
+    pub form_mode: bool,
+    /// Editing one form field inside the top input.
+    pub form_editing: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -86,6 +111,90 @@ pub struct ViewParams<'a> {
     pub has_icon: &'a dyn Fn(&str) -> bool,
     /// Effective Acrylic concentration shown in the dynamic Acrylic row label, in percent.
     pub acrylic_percent: u32,
+    /// Enabled snippet library metadata; `None` when disabled (zero path).
+    pub snippets: Option<&'a SnippetContext<'a>>,
+}
+
+fn parse_snippet_scope(q: &str) -> Option<(SnippetFilter, &str)> {
+    if let Some(rest) = q.strip_prefix("/snip") {
+        if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
+            return Some((SnippetFilter::All, rest.trim_start()));
+        }
+    }
+    if let Some(rest) = q.strip_prefix("/vault") {
+        if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
+            return Some((SnippetFilter::VaultOnly, rest.trim_start()));
+        }
+    }
+    None
+}
+
+fn snippet_row(i: usize, hit: &SnippetHit, selected: bool, hover: bool) -> ViewRow {
+    ViewRow {
+        idx: i,
+        name: hit.name.clone(),
+        sub: Some(hit.subtitle.clone()),
+        sub_current: hit.pending,
+        selected,
+        hover,
+        avatar: Some(AvatarSpec::Emoji(if hit.kind == SnippetKind::Sensitive { "🔒" } else { "📋" }.to_string())),
+        is_note: false,
+        action: ViewAction::Snippet(SnippetRef { id: hit.id.clone(), kind: hit.kind }),
+    }
+}
+
+fn snippet_view(
+    p: &ViewParams<'_>,
+    hits: Vec<SnippetHit>,
+    empty_note: Option<String>,
+    in_slash: bool,
+) -> ViewState {
+    let count = hits.len();
+    let mut sel = p.selected;
+    if count == 0 {
+        sel = 0;
+    } else if sel < 0 || sel as usize >= count {
+        sel = (count as i32 - 1).max(0);
+    }
+    let mut rows: Vec<ViewRow> = hits
+        .iter()
+        .enumerate()
+        .map(|(i, h)| snippet_row(i, h, sel == i as i32, p.hover_row == Some(i)))
+        .collect();
+    if count == 0 {
+        let msg = empty_note.unwrap_or_else(|| "无匹配片段".to_string());
+        rows.push(note_row(&msg));
+    }
+    let target_height = logical_height(true, rows.len());
+    let note_text = if count == 0 {
+        Some(rows.iter().find(|r| r.is_note).map(|r| r.name.clone()).unwrap_or_default())
+    } else {
+        None
+    };
+    ViewState {
+        rows,
+        row_count: count,
+        show_list: true,
+        no_hits: count == 0,
+        filtered: Vec::new(),
+        selected: sel,
+        active_cmd: None,
+        footer: FooterView {
+            show_list: true,
+            no_hits: count == 0,
+            in_slash,
+            active_cmd: false,
+            has_valid_selection: count > 0 && sel >= 0 && (sel as usize) < count,
+            browsing: false,
+            acrylic_adjust: false,
+            snippet_selected: count > 0,
+            form_mode: false,
+            form_editing: false,
+        },
+        target_height,
+        preview_target: None,
+        empty_note: note_text,
+    }
 }
 
 impl ViewState {
@@ -152,6 +261,48 @@ pub fn derive_view(p: &ViewParams<'_>) -> ViewState {
         if !slash_owned.is_some_and(|s| s.starts_with(ac.as_str())) {
             active_cmd = None;
         }
+    }
+
+    if let Some(ctx) = p.snippets {
+        if let Some((filter, rest)) = parse_snippet_scope(p.query) {
+            let hits: Vec<SnippetHit> = if rest.trim().is_empty() {
+                recent_snippets(ctx.entries, ctx.usage, filter, p.max_rows)
+            } else {
+                search_snippets(ctx.entries, ctx.usage, rest, filter, ctx.now_ms)
+                    .into_iter()
+                    .take(p.max_rows)
+                    .collect()
+            };
+            let note = if hits.is_empty() {
+                if rest.trim().is_empty() {
+                    Some(
+                        if ctx.entries.is_empty() {
+                            "暂无片段 · Ctrl+N 新建 / 托盘导入".to_string()
+                        } else {
+                            "该范围暂无条目".to_string()
+                        },
+                    )
+                } else {
+                    Some("无匹配片段 · 试试拼音、ID 或标签".to_string())
+                }
+            } else {
+                None
+            };
+            return snippet_view(p, hits, note, true);
+        }
+        if p.query.trim().is_empty() {
+            let hits = recent_snippets(ctx.entries, ctx.usage, SnippetFilter::All, p.max_rows);
+            if !hits.is_empty() {
+                return snippet_view(p, hits, None, false);
+            }
+        }
+    } else if parse_snippet_scope(p.query).is_some() {
+        return snippet_view(
+            p,
+            Vec::new(),
+            Some("片段库未启用 · 在 settings.json 设置 snippets_enabled 为 true".to_string()),
+            true,
+        );
     }
 
     let mut rows: Vec<ViewRow> = Vec::new();
@@ -247,51 +398,122 @@ pub fn derive_view(p: &ViewParams<'_>) -> ViewState {
         }
     } else {
         let query = p.query.trim();
-        filtered = if !query.is_empty() {
-            p.matcher.search(p.query).into_iter().take(p.max_rows).collect()
-        } else if p.browsing {
-            p.matcher.frequent(p.max_rows)
-        } else {
-            Vec::new()
-        };
-        let mut sel = p.selected;
-        if sel < 0 || sel >= filtered.len() as i32 {
-            sel = (filtered.len() as i32 - 1).max(0);
-        }
-        selected = sel;
-        show_list = !query.is_empty() || p.browsing;
-        no_hits = show_list && filtered.is_empty();
-        for (i, &ai) in filtered.iter().enumerate() {
-            let app = p.matcher.apps()[ai].clone();
-            let avatar = if let Some(e) = system_emoji(&app.launch_path) {
-                AvatarSpec::Emoji(e.to_string())
-            } else if (p.has_icon)(&app.launch_path) {
-                AvatarSpec::Icon(app.launch_path.clone())
-            } else {
-                AvatarSpec::Letter(app.name.trim().chars().next().unwrap_or('?').to_uppercase().to_string())
-            };
-            rows.push(ViewRow {
-                idx: i,
-                name: app.name.clone(),
-                sub: app_subtitle(&app),
-                sub_current: false,
-                selected: selected == i as i32,
-                hover: p.hover_row == Some(i),
-                avatar: Some(avatar),
-                is_note: false,
-                action: ViewAction::Launch(app),
+        if !query.is_empty() && p.snippets.is_some() {
+            let ctx = p.snippets.unwrap();
+            let app_hits = p.matcher.search_scored(p.query);
+            let snip_hits = search_snippets(ctx.entries, ctx.usage, p.query, SnippetFilter::All, ctx.now_ms);
+            let fam = |t: u32| if t == 5 || t == 6 { t - 1 } else { t };
+            let mut merged: Vec<(u32, usize, f64, usize, Option<usize>, Option<SnippetHit>)> = Vec::new();
+            let mut order = 0usize;
+            for (idx, tier, len, w) in app_hits {
+                merged.push((fam(tier), len, w, order, Some(idx), None));
+                order += 1;
+            }
+            for h in snip_hits {
+                // Snippet tiers: 0 = ID exact, 1 = ID prefix, 2.. = shared
+                // pinyin tiers shifted +1 so IDs outrank pinyin inside the
+                // snippet pool. Shift back when merging with app hits so equal
+                // match qualities line up across both pools.
+                let key_tier = if h.tier >= 2 { fam(h.tier - 1) } else { h.tier };
+                merged.push((key_tier, h.len, h.weight, order, None, Some(h)));
+                order += 1;
+            }
+            merged.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then(a.1.cmp(&b.1))
+                    .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+                    .then(a.3.cmp(&b.3))
             });
-        }
-        if no_hits {
-            let msg = if !query.is_empty() {
-                "无匹配 · 试试拼音首字母或缩短关键词"
+            merged.truncate(p.max_rows);
+            let total = merged.len();
+            let mut sel = p.selected;
+            if sel < 0 || sel >= total as i32 {
+                sel = (total as i32 - 1).max(0);
+            }
+            selected = sel;
+            show_list = true;
+            no_hits = total == 0;
+            for (i, (_, _, _, _, app_idx, hit)) in merged.into_iter().enumerate() {
+                if let Some(ai) = app_idx {
+                    filtered.push(ai);
+                    let app = p.matcher.apps()[ai].clone();
+                    let avatar = if let Some(e) = system_emoji(&app.launch_path) {
+                        AvatarSpec::Emoji(e.to_string())
+                    } else if (p.has_icon)(&app.launch_path) {
+                        AvatarSpec::Icon(app.launch_path.clone())
+                    } else {
+                        AvatarSpec::Letter(
+                            app.name.trim().chars().next().unwrap_or('?').to_uppercase().to_string(),
+                        )
+                    };
+                    rows.push(ViewRow {
+                        idx: i,
+                        name: app.name.clone(),
+                        sub: app_subtitle(&app),
+                        sub_current: false,
+                        selected: selected == i as i32,
+                        hover: p.hover_row == Some(i),
+                        avatar: Some(avatar),
+                        is_note: false,
+                        action: ViewAction::Launch(app),
+                    });
+                } else if let Some(h) = hit {
+                    rows.push(snippet_row(i, &h, selected == i as i32, p.hover_row == Some(i)));
+                }
+            }
+            if no_hits {
+                let msg = "无匹配 · 试试拼音首字母或缩短关键词";
+                empty_note = Some(msg.to_string());
+                rows.push(note_row(msg));
+            }
+            row_count = total;
+        } else {
+            filtered = if !query.is_empty() {
+                p.matcher.search(p.query).into_iter().take(p.max_rows).collect()
+            } else if p.browsing {
+                p.matcher.frequent(p.max_rows)
             } else {
-                "暂无条目 · 用托盘菜单添加便携应用"
+                Vec::new()
             };
-            empty_note = Some(msg.to_string());
-            rows.push(note_row(msg));
+            let mut sel = p.selected;
+            if sel < 0 || sel >= filtered.len() as i32 {
+                sel = (filtered.len() as i32 - 1).max(0);
+            }
+            selected = sel;
+            show_list = !query.is_empty() || p.browsing;
+            no_hits = show_list && filtered.is_empty();
+            for (i, &ai) in filtered.iter().enumerate() {
+                let app = p.matcher.apps()[ai].clone();
+                let avatar = if let Some(e) = system_emoji(&app.launch_path) {
+                    AvatarSpec::Emoji(e.to_string())
+                } else if (p.has_icon)(&app.launch_path) {
+                    AvatarSpec::Icon(app.launch_path.clone())
+                } else {
+                    AvatarSpec::Letter(app.name.trim().chars().next().unwrap_or('?').to_uppercase().to_string())
+                };
+                rows.push(ViewRow {
+                    idx: i,
+                    name: app.name.clone(),
+                    sub: app_subtitle(&app),
+                    sub_current: false,
+                    selected: selected == i as i32,
+                    hover: p.hover_row == Some(i),
+                    avatar: Some(avatar),
+                    is_note: false,
+                    action: ViewAction::Launch(app),
+                });
+            }
+            if no_hits {
+                let msg = if !query.is_empty() {
+                    "无匹配 · 试试拼音首字母或缩短关键词"
+                } else {
+                    "暂无条目 · 用托盘菜单添加便携应用"
+                };
+                empty_note = Some(msg.to_string());
+                rows.push(note_row(msg));
+            }
+            row_count = filtered.len();
         }
-        row_count = filtered.len();
     }
 
     let preview_target = if active_cmd.is_some() && selected >= 0 && (selected as usize) < opt_values.len() {
@@ -309,6 +531,12 @@ pub fn derive_view(p: &ViewParams<'_>) -> ViewState {
         has_valid_selection: row_count > 0 && selected >= 0 && (selected as usize) < row_count,
         browsing: p.browsing,
         acrylic_adjust,
+        snippet_selected: selected >= 0
+            && rows
+                .get(selected as usize)
+                .is_some_and(|r| matches!(r.action, ViewAction::Snippet(_))),
+        form_mode: false,
+        form_editing: false,
     };
     let target_height = logical_height(show_list, rows.len());
 
@@ -376,6 +604,7 @@ mod tests {
             is_option_current: &no_current,
             has_icon: &has_icon,
             acrylic_percent: 80,
+            snippets: None,
         });
 
         assert!(state.show_list);
@@ -418,6 +647,7 @@ mod tests {
             is_option_current: &no_current,
             has_icon: &no_icon,
             acrylic_percent: 80,
+            snippets: None,
         });
         assert!(!state.show_list);
         assert!(!state.no_hits);
@@ -444,6 +674,7 @@ mod tests {
             is_option_current: &no_current,
             has_icon: &no_icon,
             acrylic_percent: 80,
+            snippets: None,
         });
         assert_eq!(state.row_count, 5);
         assert_eq!(state.selected, -1);
@@ -466,6 +697,7 @@ mod tests {
             is_option_current: &no_current,
             has_icon: &no_icon,
             acrylic_percent: 80,
+            snippets: None,
         });
         assert_eq!(state.row_count, 1);
         assert_eq!(state.selected, 0);
@@ -492,6 +724,7 @@ mod tests {
             is_option_current: &current_dark,
             has_icon: &no_icon,
             acrylic_percent: 80,
+            snippets: None,
         });
         assert_eq!(state.row_count, 11);
         assert_eq!(state.active_cmd.as_deref(), Some("theme"));
@@ -517,6 +750,7 @@ mod tests {
             is_option_current: &no_current,
             has_icon: &no_icon,
             acrylic_percent: 80,
+            snippets: None,
         });
         assert_eq!(state.preview_target, Some(CommandAction::ThemePref(ThemePref::Auto)));
 
@@ -547,6 +781,7 @@ mod tests {
             is_option_current: &committed_acrylic,
             has_icon: &no_icon,
             acrylic_percent: 80,
+            snippets: None,
         });
         assert_eq!(state.row_count, 11);
         assert_eq!(
@@ -575,6 +810,7 @@ mod tests {
             is_option_current: &committed_acrylic,
             has_icon: &no_icon,
             acrylic_percent: 72,
+            snippets: None,
         });
         assert_eq!(state.rows[10].name, "材质 · Acrylic（浓度 72%）");
         assert!(!state.footer.acrylic_adjust);
@@ -606,6 +842,7 @@ mod tests {
             is_option_current: &no_current,
             has_icon: &no_icon,
             acrylic_percent: 80,
+            snippets: None,
         });
         assert_eq!(state.active_cmd, None);
         assert!(!state.footer.active_cmd);
@@ -631,6 +868,7 @@ mod tests {
             is_option_current: &no_current,
             has_icon: &no_icon,
             acrylic_percent: 80,
+            snippets: None,
         });
         assert!(no_hits.show_list && no_hits.no_hits);
         assert_eq!(no_hits.row_count, 0);
@@ -655,6 +893,7 @@ mod tests {
             is_option_current: &no_current,
             has_icon: &no_icon,
             acrylic_percent: 80,
+            snippets: None,
         });
         assert!(browsing.show_list && browsing.no_hits);
         assert_eq!(browsing.empty_note.as_deref(), Some("暂无条目 · 用托盘菜单添加便携应用"));
@@ -673,6 +912,7 @@ mod tests {
             is_option_current: &no_current,
             has_icon: &no_icon,
             acrylic_percent: 80,
+            snippets: None,
         });
         assert_eq!(no_opt.row_count, 0);
         assert_eq!(no_opt.empty_note.as_deref().map(|s| s.starts_with("无匹配 · 可选 ")), Some(true));
@@ -692,6 +932,7 @@ mod tests {
             is_option_current: &no_current,
             has_icon: &no_icon,
             acrylic_percent: 80,
+            snippets: None,
         });
         assert_eq!(unknown.row_count, 0);
         assert_eq!(unknown.empty_note.as_deref(), Some("无此指令 · 退格查看全部指令"));
@@ -719,6 +960,7 @@ mod tests {
             is_option_current: &no_current,
             has_icon: &no_icon,
             acrylic_percent: 80,
+            snippets: None,
         });
         assert!(state.show_list && !state.no_hits);
         assert_eq!(state.row_count, 2);
@@ -741,6 +983,7 @@ mod tests {
             is_option_current: &no_current,
             has_icon: &no_icon,
             acrylic_percent: 80,
+            snippets: None,
         });
         assert_eq!(state.row_count, 2);
         assert_eq!(state.rows.len(), 2);
@@ -756,5 +999,141 @@ mod tests {
         assert_eq!(app_subtitle(&a).as_deref(), Some("系统"));
         a.comment = None;
         assert_eq!(app_subtitle(&a), None);
+    }
+
+    fn snippet_entry(id: &str, name: &str, kind: SnippetKind, alias: &str) -> Snippet {
+        let mut s = match kind {
+            SnippetKind::Sensitive => Snippet::new_sensitive(name, "acct", 100),
+            SnippetKind::Normal => Snippet::new_normal(name, "正文", 100),
+        };
+        s.id = id.to_string();
+        if !alias.is_empty() {
+            s.aliases = vec![alias.to_string()];
+        }
+        s
+    }
+
+    fn snippet_params<'a>(
+        m: &'a AppMatcher,
+        commands: &'a [crate::slash::CommandDef],
+        snippets: Option<&'a SnippetContext<'a>>,
+        query: &'a str,
+        selected: i32,
+    ) -> ViewParams<'a> {
+        ViewParams {
+            query,
+            selected,
+            browsing: false,
+            active_cmd: None,
+            hover_row: None,
+            max_rows: 6,
+            commands,
+            matcher: m,
+            is_option_current: &no_current,
+            has_icon: &no_icon,
+            acrylic_percent: 80,
+            snippets,
+        }
+    }
+
+    #[test]
+    fn snippets_disabled_never_enters_search_pool_and_snip_scope_explains() {
+        let m = matcher_with(vec![app("Chrome")]);
+        let commands = build_commands();
+        let state = derive_view(&snippet_params(&m, &commands, None, "hosp001", 0));
+        assert_eq!(state.row_count, 0);
+        assert!(state.rows.iter().all(|r| !matches!(r.action, ViewAction::Snippet(_))));
+
+        let state = derive_view(&snippet_params(&m, &commands, None, "/snip", 0));
+        assert_eq!(state.row_count, 0);
+        assert!(state.empty_note.as_deref().unwrap_or("").contains("片段库未启用"));
+        let state = derive_view(&snippet_params(&m, &commands, None, "/vault", 0));
+        assert!(state.empty_note.as_deref().unwrap_or("").contains("片段库未启用"));
+
+        // Empty query keeps the original "no list" behavior when no snippet pool exists.
+        let state = derive_view(&snippet_params(&m, &commands, None, "", 0));
+        assert!(!state.show_list);
+    }
+
+    #[test]
+    fn empty_query_shows_recent_snippets_with_pending_first_and_selected() {
+        let m = matcher_with(vec![app("Chrome")]);
+        let commands = build_commands();
+        let mut a = snippet_entry("a", "普通片段", SnippetKind::Normal, "n1");
+        a.modified_at = 10;
+        let mut b = snippet_entry("b", "医院账号", SnippetKind::Sensitive, "HOSP001");
+        b.pending_enc = Some("ZW5j".into());
+        b.pending_since = Some(1);
+        let usage = HashMap::new();
+        let entries = vec![a, b];
+        let ctx = SnippetContext { entries: &entries, usage: &usage, now_ms: 1000 };
+        let state = derive_view(&snippet_params(&m, &commands, Some(&ctx), "", 0));
+        assert!(state.show_list);
+        assert_eq!(state.row_count, 2);
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.rows[0].name, "医院账号");
+        assert!(state.rows[0].sub_current);
+        assert_eq!(state.rows[0].sub.as_deref(), Some("敏感 · 待确认改密 · 账号 acct · ID HOSP001"));
+        assert!(state.footer.snippet_selected);
+        assert!(matches!(&state.rows[0].action, ViewAction::Snippet(s) if s.id == "b"));
+        assert!(matches!(&state.rows[1].action, ViewAction::Snippet(s) if s.id == "a"));
+    }
+
+    #[test]
+    fn merged_search_puts_id_exact_first_and_mixes_apps_and_snippets() {
+        let m = matcher_with(vec![app("HOSP001 工具"), app("Chrome")]);
+        let commands = build_commands();
+        let entries = vec![
+            snippet_entry("id", "医院账号", SnippetKind::Sensitive, "HOSP001"),
+            snippet_entry("id2", "医院备用", SnippetKind::Sensitive, "HOSP001-ALT"),
+            snippet_entry("chr", "Chrome 地址", SnippetKind::Normal, "x1"),
+        ];
+        let usage = HashMap::new();
+        let ctx = SnippetContext { entries: &entries, usage: &usage, now_ms: 1000 };
+
+        let state = derive_view(&snippet_params(&m, &commands, Some(&ctx), "hosp001", 0));
+        let first = &state.rows[0];
+        assert_eq!(first.name, "医院账号");
+        assert_eq!(first.avatar, Some(AvatarSpec::Emoji("🔒".into())));
+        assert!(matches!(&first.action, ViewAction::Snippet(s) if s.id == "id"));
+        assert!(state.rows.iter().any(|r| matches!(r.action, ViewAction::Launch(_))));
+
+        // Query that matches an app and a snippet name: both pools present.
+        let state = derive_view(&snippet_params(&m, &commands, Some(&ctx), "chr", 0));
+        let has_app = state.rows.iter().any(|r| matches!(&r.action, ViewAction::Launch(a) if a.name == "Chrome"));
+        let has_snip = state.rows.iter().any(|r| matches!(&r.action, ViewAction::Snippet(s) if s.id == "chr"));
+        assert!(has_app && has_snip, "rows={:?}", state.rows.iter().map(|r| &r.name).collect::<Vec<_>>());
+        assert_eq!(state.rows[0].name, "Chrome");
+    }
+
+    #[test]
+    fn snip_and_vault_scopes_filter_and_show_recent_or_matches() {
+        let m = matcher_with(vec![]);
+        let commands = build_commands();
+        let entries = vec![
+            snippet_entry("n", "普通片段", SnippetKind::Normal, "N1"),
+            snippet_entry("s", "医院账号", SnippetKind::Sensitive, "HOSP001"),
+        ];
+        let usage = HashMap::new();
+        let ctx = SnippetContext { entries: &entries, usage: &usage, now_ms: 1000 };
+
+        let all = derive_view(&snippet_params(&m, &commands, Some(&ctx), "/snip", 0));
+        assert_eq!(all.row_count, 2);
+        assert!(all.footer.in_slash && all.footer.snippet_selected);
+
+        let vault = derive_view(&snippet_params(&m, &commands, Some(&ctx), "/vault", 0));
+        assert_eq!(vault.row_count, 1);
+        assert_eq!(vault.rows[0].name, "医院账号");
+
+        // Scoped search hits pinyin initials and alias.
+        let hit = derive_view(&snippet_params(&m, &commands, Some(&ctx), "/snip yyzh", 0));
+        assert_eq!(hit.row_count, 1);
+        assert_eq!(hit.rows[0].name, "医院账号");
+        let hit = derive_view(&snippet_params(&m, &commands, Some(&ctx), "/vault hosp", 0));
+        assert_eq!(hit.row_count, 1);
+
+        let miss = derive_view(&snippet_params(&m, &commands, Some(&ctx), "/vault 普通", 0));
+        assert_eq!(miss.row_count, 0);
+        assert!(miss.empty_note.as_deref().unwrap_or("").contains("无匹配片段"));
     }
 }

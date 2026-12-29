@@ -92,6 +92,9 @@ pub struct Config {
     pub acrylic_opacity: Option<serde_json::Value>,
     #[serde(default)]
     pub colors: HashMap<String, String>,
+    /// 片段库开关（snake_case）：默认关闭；关闭时不读取 snippets.json、不进搜索池。
+    #[serde(rename = "snippets_enabled", default)]
+    pub snippets_enabled: bool,
 }
 
 impl Config {
@@ -143,6 +146,7 @@ impl Default for Config {
             material: DEFAULT_MATERIAL.to_string(),
             acrylic_opacity: None,
             colors: HashMap::new(),
+            snippets_enabled: false,
         }
     }
 }
@@ -181,7 +185,10 @@ pub const DEFAULT_SETTINGS_TEMPLATE: &str = r#"{
   // 强调族：accent-dim / accent-faint / accent-row / accent-zero / border-raised
   // 中性族：hover / border / sub-on-accent
   // 阴影/辉光：glow-color / shadow-1 / shadow-2
-  "colors": {}
+  "colors": {},
+  // 片段库（默认关闭）：开启后读取同目录 snippets.json 并进入搜索池；关闭时零读取、零常驻开销
+  // 敏感条目密码仅以 DPAPI 密文存储，元数据明文；snippets.json 不是加密数据库
+  "snippets_enabled": false
 }"#;
 
 pub struct ConfigStore {
@@ -712,4 +719,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn snippets_enabled_defaults_false_and_roundtrips() {
+        let cfg = Config::default();
+        assert!(!cfg.snippets_enabled);
+        let parsed: Config = json5::from_str("{}").unwrap();
+        assert!(!parsed.snippets_enabled);
+        let parsed: Config = json5::from_str("{ snippets_enabled: true }").unwrap();
+        assert!(parsed.snippets_enabled);
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("\"snippets_enabled\":false"), "{json}");
+    }
 }
