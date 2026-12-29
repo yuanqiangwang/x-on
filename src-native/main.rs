@@ -77,7 +77,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use edit::EditBuffer;
-use xon_core::config::MaterialPref;
+use xon_core::config::{MaterialPref, ACRYLIC_OPACITY_MAX, ACRYLIC_OPACITY_MIN, ACRYLIC_OPACITY_STEP};
 use xon_core::layout::{self, logical_height, CHROME_H, INPUT_RIGHT, INPUT_X};
 use xon_core::slash::CommandAction;
 use xon_core::view::{derive_view, ViewAction as RowAction, ViewParams, ViewState};
@@ -277,6 +277,11 @@ struct App {
     preview_material: Option<MaterialPref>,
     applied_material: MaterialPref,
     applied_fallback_reason: Option<&'static str>,
+    /// Committed Acrylic opacity from settings.json (`None` = auto theme default).
+    committed_opacity: Option<f32>,
+    /// Live ←/→ preview opacity while the Acrylic row is selected (never written to disk).
+    preview_opacity: Option<f32>,
+    applied_opacity: f32,
     test_fallback_code: u32,
     show_anim: Option<ShowAnim>,
     sel_anim: Option<SelAnim>,
@@ -298,6 +303,7 @@ impl App {
         let icon_cache = xon_core::icon_cache::IconCache::new(dir.clone());
         let mut theme_module = xon_core::theme::ThemeModule::new(system_theme);
         theme_module.apply_settings(Some(&cfg.theme), &cfg.colors);
+        let committed_opacity = cfg.acrylic_opacity_valid();
         let icon_target_px = layout::icon_px(dpi);
         Self {
             dir,
@@ -340,6 +346,9 @@ impl App {
             preview_material: None,
             applied_material: MaterialPref::Opaque,
             applied_fallback_reason: None,
+            committed_opacity,
+            preview_opacity: None,
+            applied_opacity: 0.0,
             test_fallback_code: 0,
             show_anim: None,
             sel_anim: None,
@@ -442,7 +451,67 @@ impl App {
             matcher: &self.matcher,
             is_option_current: &is_current,
             has_icon: &has_icon,
+            acrylic_percent: self.acrylic_percent(),
         })
+    }
+
+    fn default_acrylic_opacity(&self) -> f32 {
+        let dark = self.theme_module.appearance().theme == xon_core::theme::ThemeMode::Dark;
+        render::acrylic_bg_alpha(dark, None, None)
+    }
+
+    /// Effective concentration: preview value > committed config value > theme default.
+    fn effective_acrylic_opacity(&self) -> f32 {
+        let dark = self.theme_module.appearance().theme == xon_core::theme::ThemeMode::Dark;
+        render::acrylic_bg_alpha(dark, self.preview_opacity, self.committed_opacity)
+    }
+
+    fn acrylic_percent(&self) -> u32 {
+        (self.effective_acrylic_opacity() * 100.0).round() as u32
+    }
+
+    /// Re-sync the dynamic Acrylic row label after `sync_preview` changed the effective
+    /// theme/appearance (build_view may have run against the previous preview theme).
+    fn update_acrylic_row_text(&mut self) {
+        let pct = self.acrylic_percent();
+        let is_cur = MaterialPref::parse(&self.cfg.material) == MaterialPref::Acrylic;
+        let hint = "半透明毛玻璃 · ←→ 调浓度";
+        for row in &mut self.view.rows {
+            if matches!(row.action, RowAction::Option(CommandAction::Material(MaterialPref::Acrylic))) {
+                row.name = format!("材质 · Acrylic（浓度 {pct}%）");
+                row.sub = Some(if is_cur { format!("当前 · {hint}") } else { hint.to_string() });
+                row.sub_current = is_cur;
+            }
+        }
+    }
+
+    fn trace_invalid_opacity(&self) {
+        if let Some(raw) = self.cfg.acrylic_opacity_invalid_raw() {
+            self.trace(
+                "acrylic_opacity_invalid",
+                &format!("raw={} fallback=auto config_preserved=1", raw.replace('"', "'")),
+            );
+        }
+    }
+
+    /// While the Acrylic row is selected under `/theme`, ←/→ steps the preview concentration
+    /// by 0.02 (clamped to the legal range), updates the live presentation and leaves disk
+    /// untouched. Returns false when the key should keep its normal cursor-move behavior.
+    fn adjust_acrylic_opacity(&mut self, delta: f32, hwnd: HWND) -> bool {
+        let on_acrylic_row = self.view.active_cmd.as_deref() == Some("theme")
+            && self.view.preview_target.as_ref().and_then(|a| a.material_pref()) == Some(MaterialPref::Acrylic);
+        if !on_acrylic_row {
+            return false;
+        }
+        let base = self.effective_acrylic_opacity();
+        let next = ((base + delta).clamp(ACRYLIC_OPACITY_MIN, ACRYLIC_OPACITY_MAX) * 100.0).round() / 100.0;
+        self.preview_opacity = Some(next);
+        self.recompute(hwnd);
+        self.trace(
+            "acrylic_opacity_preview",
+            &format!("value={next:.2} preview={} committed={} written=0", self.preview_opacity.is_some() as u8, self.committed_opacity.map(|v| format!("{v:.2}")).unwrap_or_else(|| "auto".into())),
+        );
+        true
     }
 
     fn cancel_animations(&mut self, hwnd: HWND) {
@@ -528,6 +597,7 @@ impl App {
         self.mouse_down_row = None;
         self.theme_module.preview(None);
         self.preview_material = None;
+        self.preview_opacity = None;
         self.apply_appearance(&self.theme_module.appearance());
         let _ = self.apply_material_state(hwnd, false);
         let new_h = logical_height(false, 0);
@@ -552,6 +622,7 @@ impl App {
         }
         self.view = state;
         self.sync_preview(hwnd);
+        self.update_acrylic_row_text();
         self.request_missing_icons();
         self.draw(hwnd);
         self.trace_view_state();
@@ -564,6 +635,11 @@ impl App {
         }
         let mp = self.view.preview_target.as_ref().and_then(|a| a.material_pref());
         self.preview_material = mp;
+        // Moving off the Acrylic row (or leaving /theme via Esc) drops the live
+        // concentration preview so committed material + opacity are restored.
+        if mp != Some(MaterialPref::Acrylic) {
+            self.preview_opacity = None;
+        }
         let _ = self.apply_material_state(hwnd, false);
     }
 
@@ -573,8 +649,10 @@ impl App {
     /// Returns `true` when effective material state changed.
     fn apply_material_state(&mut self, hwnd: HWND, force: bool) -> bool {
         let dark_theme = self.theme_module.appearance().theme == xon_core::theme::ThemeMode::Dark;
+        let opacity = render::acrylic_bg_alpha(dark_theme, self.preview_opacity, self.committed_opacity);
         if let Some(r) = self.renderer.as_mut() {
             r.set_material_mode(self.applied_material == MaterialPref::Acrylic, dark_theme);
+            r.set_acrylic_opacity(self.preview_opacity, self.committed_opacity);
         }
 
         let pref = self.preview_material.unwrap_or_else(|| MaterialPref::parse(&self.cfg.material));
@@ -585,7 +663,9 @@ impl App {
         };
         let mut effective = material::effective_material(pref, reason);
 
-        let unchanged = effective == self.applied_material && reason == self.applied_fallback_reason;
+        let unchanged = effective == self.applied_material
+            && reason == self.applied_fallback_reason
+            && (opacity - self.applied_opacity).abs() < 1e-6;
         if unchanged && !force {
             return false;
         }
@@ -603,13 +683,15 @@ impl App {
             }
         }
 
-        // Re-assert acrylic flag on renderer after any fallback decision.
+        // Re-assert acrylic flag and opacity on renderer after any fallback decision.
         if let Some(r) = self.renderer.as_mut() {
             r.set_material_mode(effective == MaterialPref::Acrylic, dark_theme);
+            r.set_acrylic_opacity(self.preview_opacity, self.committed_opacity);
         }
 
         self.applied_material = effective;
         self.applied_fallback_reason = reason;
+        self.applied_opacity = opacity;
         let committed = MaterialPref::parse(&self.cfg.material).as_str();
         let pref_str = pref.as_str();
         if let Some(r) = reason {
@@ -620,7 +702,7 @@ impl App {
         } else {
             self.trace(
                 "material_apply",
-                &format!("pref={pref_str} effective={} committed={committed} preview={}", effective.as_str(), self.preview_material.is_some() as u8),
+                &format!("pref={pref_str} effective={} committed={committed} preview={} opacity={opacity:.2}", effective.as_str(), self.preview_material.is_some() as u8),
             );
         }
         true
@@ -644,6 +726,7 @@ impl App {
             SetTimer(Some(hwnd), TIMER_SEL, 16, None);
         }
         self.sync_preview(hwnd);
+        self.update_acrylic_row_text();
         self.draw(hwnd);
         self.trace_view_state();
     }
@@ -875,18 +958,38 @@ impl App {
             CommandAction::DefaultColors => {
                 self.commit_theme(xon_core::theme::ThemeChoice::Default, hwnd);
             }
-            CommandAction::Material(m) => match self.store.set_material(m.as_str()) {
-                Ok(c) => {
-                    self.cfg.material = c.material;
-                    self.preview_material = None;
-                    let _ = self.apply_material_state(hwnd, false);
-                    self.recompute(hwnd);
+            CommandAction::Material(m) => {
+                let opacity_to_commit = if m == MaterialPref::Acrylic {
+                    let v = self.preview_opacity.or(self.committed_opacity).unwrap_or_else(|| self.default_acrylic_opacity());
+                    Some((v.clamp(ACRYLIC_OPACITY_MIN, ACRYLIC_OPACITY_MAX) * 100.0).round() / 100.0)
+                } else {
+                    None
+                };
+                let res = self.store.set_material_with_opacity(m.as_str(), opacity_to_commit);
+                match res {
+                    Ok(c) => {
+                        self.cfg.material = c.material;
+                        self.cfg.acrylic_opacity = c.acrylic_opacity;
+                        self.committed_opacity = self.cfg.acrylic_opacity_valid();
+                        self.preview_material = None;
+                        self.preview_opacity = None;
+                        let _ = self.apply_material_state(hwnd, false);
+                        self.trace(
+                            "material_commit",
+                            &format!(
+                                "material={} opacity={}",
+                                self.cfg.material,
+                                opacity_to_commit.map(|v| format!("{v:.2}")).unwrap_or_else(|| "unchanged".into())
+                            ),
+                        );
+                        self.recompute(hwnd);
+                    }
+                    Err(e) => {
+                        self.trace("material_commit_err", &e.replace('"', "'"));
+                        self.recompute(hwnd);
+                    }
                 }
-                Err(e) => {
-                    self.trace("material_commit_err", &e.replace('"', "'"));
-                    self.recompute(hwnd);
-                }
-            },
+            }
             CommandAction::OpenConfig => self.open_config(),
         }
     }
@@ -934,6 +1037,7 @@ impl App {
         let mat_acrylic = self.applied_material == MaterialPref::Acrylic;
         if let Some(r) = self.renderer.as_mut() {
             r.set_material_mode(mat_acrylic, dark_theme);
+            r.set_acrylic_opacity(self.preview_opacity, self.committed_opacity);
             if let Err(e) = r.render(
                 hwnd,
                 &self.edit,
@@ -1196,9 +1300,24 @@ impl App {
         let rows_changed = new_rows != self.cfg.result_rows;
 
         let mat_changed = self.cfg.material != cfg.material;
+        let old_opacity_raw = self.cfg.acrylic_opacity.clone();
         self.cfg = cfg;
+        self.committed_opacity = self.cfg.acrylic_opacity_valid();
+        if self.cfg.acrylic_opacity != old_opacity_raw || self.cfg.acrylic_opacity_invalid_raw().is_some() {
+            self.trace_invalid_opacity();
+        }
         let _ = self.apply_material_state(hwnd, false);
-        self.trace("cfg_reload", &format!("rows={} theme={} mat={} mat_changed={}", self.cfg.result_rows, self.cfg.theme, self.cfg.material, mat_changed as u8));
+        self.trace(
+            "cfg_reload",
+            &format!(
+                "rows={} theme={} mat={} mat_changed={} opacity={}",
+                self.cfg.result_rows,
+                self.cfg.theme,
+                self.cfg.material,
+                mat_changed as u8,
+                self.committed_opacity.map(|v| format!("{v:.2}")).unwrap_or_else(|| "auto".into())
+            ),
+        );
         if rebuild {
             self.request_index_rebuild(hwnd);
         }
@@ -1528,8 +1647,20 @@ unsafe fn handle_key_down(hwnd: HWND, state: &mut App, vk: u32, msg: u32, wparam
             }
             true
         }
-        x if x == VK_LEFT.0 as u32 => { state.edit.move_left(shift); state.draw(hwnd); true }
-        x if x == VK_RIGHT.0 as u32 => { state.edit.move_right(shift); state.draw(hwnd); true }
+        x if x == VK_LEFT.0 as u32 => {
+            if !state.adjust_acrylic_opacity(-ACRYLIC_OPACITY_STEP, hwnd) {
+                state.edit.move_left(shift);
+                state.draw(hwnd);
+            }
+            true
+        }
+        x if x == VK_RIGHT.0 as u32 => {
+            if !state.adjust_acrylic_opacity(ACRYLIC_OPACITY_STEP, hwnd) {
+                state.edit.move_right(shift);
+                state.draw(hwnd);
+            }
+            true
+        }
         x if x == VK_HOME.0 as u32 => { state.edit.move_home(shift); state.draw(hwnd); true }
         x if x == VK_END.0 as u32 => { state.edit.move_end(shift); state.draw(hwnd); true }
         x if x == VK_BACK.0 as u32 => {
@@ -2309,6 +2440,7 @@ fn main() {
         let (index_req_tx, index_req_rx) = std::sync::mpsc::channel::<xon_core::config::SourcesConfig>();
 
         let mut app = Box::new(App::new(store, cfg, system_theme, icon_queue.clone(), icon_results.clone(), index_req_tx, dpi));
+        app.trace_invalid_opacity();
         // Reconcile the Run key with current_exe() on every startup so moving or
         // rebuilding the exe updates the registered path even when `autostart` stays true.
         // Does not touch an existing StartupApproved value (respects Task Manager disable).

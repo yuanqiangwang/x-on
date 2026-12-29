@@ -62,6 +62,8 @@ pub struct Renderer {
     ulw_h: i32,
     acrylic: bool,
     dark_theme: bool,
+    acrylic_opacity_preview: Option<f32>,
+    acrylic_opacity_config: Option<f32>,
     solid_buf: PremulBuf,
     shape_buf: PremulBuf,
     mask_buf: PremulBuf,
@@ -126,8 +128,14 @@ fn boost_alpha(c: [f32; 4], factor: f32) -> [f32; 4] {
     [c[0], c[1], c[2], (c[3] * factor).clamp(0.0, 1.0)]
 }
 
-pub fn acrylic_bg_alpha(dark: bool) -> f32 {
-    if dark { ACRYLIC_BG_ALPHA_DARK } else { ACRYLIC_BG_ALPHA_LIGHT }
+/// Resolve the effective Acrylic background tint concentration:
+/// preview value > configured value > theme default (dark 0.80 / light 0.85).
+/// The result is clamped to the legal range as a last line of defence; config parsing
+/// already rejects out-of-range entries (they fall back to auto).
+pub fn acrylic_bg_alpha(dark: bool, preview: Option<f32>, config: Option<f32>) -> f32 {
+    let default = if dark { ACRYLIC_BG_ALPHA_DARK } else { ACRYLIC_BG_ALPHA_LIGHT };
+    let v = preview.or(config).unwrap_or(default);
+    v.clamp(xon_core::config::ACRYLIC_OPACITY_MIN, xon_core::config::ACRYLIC_OPACITY_MAX)
 }
 
 /// Pack straight RGBA (0..1) into premultiplied little-endian `0xAARRGGBB` (BGRA bytes in memory),
@@ -355,6 +363,8 @@ impl Renderer {
                 ulw_h: 0,
                 acrylic: false,
                 dark_theme: true,
+                acrylic_opacity_preview: None,
+                acrylic_opacity_config: None,
                 solid_buf: PremulBuf::new(),
                 shape_buf: PremulBuf::new(),
                 mask_buf: PremulBuf::new(),
@@ -383,6 +393,13 @@ impl Renderer {
     pub fn set_material_mode(&mut self, acrylic: bool, dark_theme: bool) {
         self.acrylic = acrylic;
         self.dark_theme = dark_theme;
+    }
+
+    /// Live preview opacity (←/→ on the Acrylic row) and committed config opacity
+    /// (valid `acrylic_opacity`; `None` = auto theme default). Preview wins over config.
+    pub fn set_acrylic_opacity(&mut self, preview: Option<f32>, config: Option<f32>) {
+        self.acrylic_opacity_preview = preview;
+        self.acrylic_opacity_config = config;
     }
 
     /// Solid premultiplied rectangle fill via a 1:1 `AlphaBlend` over the render target.
@@ -474,7 +491,7 @@ impl Renderer {
             bg_rgb.0 as f32 / 255.0,
             bg_rgb.1 as f32 / 255.0,
             bg_rgb.2 as f32 / 255.0,
-            acrylic_bg_alpha(self.dark_theme),
+            acrylic_bg_alpha(self.dark_theme, self.acrylic_opacity_preview, self.acrylic_opacity_config),
         ]
     }
 
@@ -758,6 +775,9 @@ impl Renderer {
             groups.push(vec![("/", true), (" 指令", false)]);
         } else if !f.no_hits {
             groups.push(vec![("↑↓", true), (" 选择", false)]);
+            if f.acrylic_adjust {
+                groups.push(vec![("←→", true), (" 浓度", false)]);
+            }
             if f.has_valid_selection {
                 let verb = if f.in_slash {
                     if f.active_cmd { " 应用" } else { " 确认" }
@@ -1528,7 +1548,7 @@ mod tests {
                 let ulw_p1 = *(r.ulw_bits as *const u32).add(47 * 640 + 320);
                 assert_eq!(ulw_p0 >> 24, expected_a, "frame {frame} background alpha must stay constant (got {ulw_p0:08x})");
                 assert_eq!(ulw_p1 >> 24, expected_a, "frame {frame} mid alpha must stay constant (got {ulw_p1:08x})");
-                assert_eq!(ulw_p0 & 0x00ff_ffff, premul_u32([7.0/255.0, 16.0/255.0, 24.0/255.0, acrylic_bg_alpha(true)], 1.0) & 0x00ff_ffff);
+                assert_eq!(ulw_p0 & 0x00ff_ffff, premul_u32([7.0/255.0, 16.0/255.0, 24.0/255.0, acrylic_bg_alpha(true, None, None)], 1.0) & 0x00ff_ffff);
             }
             let _ = DestroyWindow(hwnd);
         }
@@ -1629,6 +1649,58 @@ mod tests {
         let a = center >> 24;
         assert!((a as i32 - 61).abs() <= 1, "fill must composite ~0.24 alpha (61), got {a} ({center:08x})");
         assert_eq!(px[4 * 80 + 4] >> 24, 0, "corner outside rounded rect must stay empty");
+    }
+
+    #[test]
+    fn acrylic_opacity_resolution_prefers_preview_then_config_then_theme_default() {
+        assert_eq!(acrylic_bg_alpha(true, None, None), ACRYLIC_BG_ALPHA_DARK);
+        assert_eq!(acrylic_bg_alpha(false, None, None), ACRYLIC_BG_ALPHA_LIGHT);
+        assert_eq!(acrylic_bg_alpha(true, None, Some(0.72)), 0.72);
+        assert_eq!(acrylic_bg_alpha(false, None, Some(0.72)), 0.72);
+        assert_eq!(acrylic_bg_alpha(true, Some(0.88), Some(0.72)), 0.88);
+        assert_eq!(acrylic_bg_alpha(false, Some(0.88), Some(0.72)), 0.88);
+        // Out-of-range inputs are clamped defensively to the legal range.
+        assert_eq!(acrylic_bg_alpha(true, Some(0.10), None), 0.60);
+        assert_eq!(acrylic_bg_alpha(true, Some(1.50), None), 0.95);
+        let tm = xon_core::theme::ThemeModule::new(xon_core::theme::ThemeMode::Dark);
+        let colors = xon_core::theme::resolved_colors(&tm.appearance());
+        let mut r = Renderer::new(HWND::default(), 96.0, "Microsoft YaHei", colors).expect("renderer");
+        r.set_material_mode(true, true);
+        r.set_acrylic_opacity(Some(0.88), Some(0.72));
+        assert_eq!(r.bg_tint_rgba((20, 30, 40))[3], 0.88);
+        r.set_acrylic_opacity(None, Some(0.72));
+        assert_eq!(r.bg_tint_rgba((20, 30, 40))[3], 0.72);
+        r.set_acrylic_opacity(None, None);
+        assert_eq!(r.bg_tint_rgba((20, 30, 40))[3], ACRYLIC_BG_ALPHA_DARK);
+    }
+
+    #[test]
+    fn opaque_mode_pixels_are_invariant_to_acrylic_opacity() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, SetWindowPos, DestroyWindow, WS_EX_LAYERED, WS_POPUP, SWP_NOZORDER, SWP_SHOWWINDOW};
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED, windows::core::w!("STATIC"), windows::core::w!("xon_test_opaque"),
+                WS_POPUP, 50, 50, 640, 94, None, None, None, None,
+            ).unwrap();
+            let _ = SetWindowPos(hwnd, None, 50, 50, 640, 94, SWP_NOZORDER | SWP_SHOWWINDOW);
+            let tm = xon_core::theme::ThemeModule::new(xon_core::theme::ThemeMode::Dark);
+            let colors = xon_core::theme::resolved_colors(&tm.appearance());
+            let mut r = Renderer::new(hwnd, 96.0, "Microsoft YaHei", colors).expect("renderer");
+            r.set_material_mode(false, true);
+            let edit = crate::edit::EditBuffer::new();
+            let footer = xon_core::view::FooterView::default();
+            let pp = PresentParams { window_alpha: 255, dst_pos: None };
+            r.set_acrylic_opacity(None, Some(0.60));
+            r.render(hwnd, &edit, &[], false, &footer, &HashMap::new(), None, &|_| 255, pp).unwrap();
+            let base = std::slice::from_raw_parts(r.ulw_bits as *const u32, 640 * 94).to_vec();
+            for (preview, config) in [(Some(0.95), Some(0.60)), (Some(0.72), None), (None, Some(0.88))] {
+                r.set_acrylic_opacity(preview, config);
+                r.render(hwnd, &edit, &[], false, &footer, &HashMap::new(), None, &|_| 255, pp).unwrap();
+                let cur = std::slice::from_raw_parts(r.ulw_bits as *const u32, 640 * 94);
+                assert_eq!(cur, base.as_slice(), "opaque pixel baseline must not depend on opacity");
+            }
+            let _ = DestroyWindow(hwnd);
+        }
     }
 
     unsafe fn read_target_bgra(target: &IDWriteBitmapRenderTarget, w: i32, h: i32) -> Vec<u32> {

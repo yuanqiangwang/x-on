@@ -13,6 +13,14 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_ACCELERATOR: &str = "Alt+Space";
 pub const DEFAULT_MATERIAL: &str = "opaque";
 
+/// Acrylic opacity (`acrylic_opacity`) valid range and slider step.
+/// Missing field = auto (dark 0.80 / light 0.85); a number outside this range or a
+/// non-number value is treated as illegal: effective falls back to auto and the raw
+/// config value is preserved in place (same policy as an unknown `material` value).
+pub const ACRYLIC_OPACITY_MIN: f32 = 0.60;
+pub const ACRYLIC_OPACITY_MAX: f32 = 0.95;
+pub const ACRYLIC_OPACITY_STEP: f32 = 0.02;
+
 /// Window material preference (`opaque` | `acrylic`). Stored as text in settings.json
 /// so unknown future values never fail JSON parsing; runtime interpretation falls back
 /// to `Opaque` for anything unrecognized.
@@ -61,7 +69,7 @@ impl Default for SourcesConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
     #[serde(default = "Config::default_accelerator")]
@@ -78,6 +86,10 @@ pub struct Config {
     pub theme: String,
     #[serde(default = "Config::default_material")]
     pub material: String,
+    /// Raw optional `acrylic_opacity` value (any JSON value) so non-number / out-of-range
+    /// entries never break parsing and the original value stays in the struct and on disk.
+    #[serde(rename = "acrylic_opacity", default, skip_serializing_if = "Option::is_none")]
+    pub acrylic_opacity: Option<serde_json::Value>,
     #[serde(default)]
     pub colors: HashMap<String, String>,
 }
@@ -95,6 +107,28 @@ impl Config {
     fn default_material() -> String {
         DEFAULT_MATERIAL.to_string()
     }
+
+    /// Effective configured Acrylic opacity, or `None` when missing / illegal (= auto).
+    /// A number is legal only when finite and within [0.60, 0.95] inclusive.
+    pub fn acrylic_opacity_valid(&self) -> Option<f32> {
+        let serde_json::Value::Number(n) = self.acrylic_opacity.as_ref()? else { return None };
+        let v = n.as_f64()?;
+        if !v.is_finite() {
+            return None;
+        }
+        let v32 = v as f32;
+        if (ACRYLIC_OPACITY_MIN..=ACRYLIC_OPACITY_MAX).contains(&v32) { Some(v32) } else { None }
+    }
+
+    /// Raw text of an illegal `acrylic_opacity` value for trace logging; `None` when
+    /// the field is absent or legal.
+    pub fn acrylic_opacity_invalid_raw(&self) -> Option<String> {
+        let raw = self.acrylic_opacity.as_ref()?;
+        if self.acrylic_opacity_valid().is_some() {
+            return None;
+        }
+        Some(raw.to_string())
+    }
 }
 
 impl Default for Config {
@@ -107,6 +141,7 @@ impl Default for Config {
             sources: SourcesConfig::default(),
             theme: "auto".to_string(),
             material: DEFAULT_MATERIAL.to_string(),
+            acrylic_opacity: None,
             colors: HashMap::new(),
         }
     }
@@ -136,6 +171,9 @@ pub const DEFAULT_SETTINGS_TEMPLATE: &str = r#"{
   "theme": "auto",
   // 窗口材质：opaque = 不透明（默认）；acrylic = 半透明毛玻璃（仅主窗口，右键菜单保持不透明）。改后立即生效
   "material": "opaque",
+  // Acrylic 材质浓度（acrylic_opacity，可选数字）：仅 material = acrylic 时生效，深浅色共用该值
+  // 有效范围 0.60–0.95；缺省 = 自动（深色 0.80 / 浅色 0.85）；非数字或越界视为非法，回退自动并保留原值
+  // 也可在 /theme 选中「材质 · Acrylic」行用 ←→ 调节（实时预览不写盘，回车写入本项）。改后立即生效
   // 自定义配色：令牌名 → 任意 CSS 颜色，留空/缺省 = 用当前主题的默认值。改后立即生效
   // 也可在启动器里输入 /theme，从内置配色预设一键套用（会写满下面这些项）
   // 全部 17 项互相独立：改一项不会带动其他项，要整套换色就逐项给
@@ -212,11 +250,35 @@ impl ConfigStore {
     }
 
     pub fn set_material(&self, material: &str) -> Result<Config, String> {
+        self.set_material_with_opacity(material, None)
+    }
+
+    /// Patch `material` and (optionally, in the same write) `acrylic_opacity` while keeping
+    /// comments and recording `own_write` so the file watcher drops the self-triggered event.
+    pub fn set_material_with_opacity(&self, material: &str, opacity: Option<f32>) -> Result<Config, String> {
         let value = material.trim().to_ascii_lowercase();
         if !matches!(value.as_str(), "opaque" | "acrylic") {
             return Err(format!("未知材质：{material}（可用：opaque / acrylic）"));
         }
-        self.patch_settings("material", &format!("\"{value}\""))
+        let opacity = match opacity {
+            Some(v) if v.is_finite() && v >= ACRYLIC_OPACITY_MIN && v <= ACRYLIC_OPACITY_MAX => Some(v),
+            Some(v) => return Err(format!("浓度超出范围：{v}（可用：0.60–0.95）")),
+            None => None,
+        };
+        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        let original = std::fs::read_to_string(self.settings_path()).unwrap_or_default();
+        let source = if original.trim().is_empty() {
+            DEFAULT_SETTINGS_TEMPLATE
+        } else {
+            original.as_str()
+        };
+        let text = replace_top_level_field(source, "material", &format!("\"{value}\""));
+        let text = match opacity {
+            Some(v) => replace_top_level_field(&text, "acrylic_opacity", &format!("{v:.2}")),
+            None => text,
+        };
+        self.persist_settings(&text)?;
+        json5::from_str::<Config>(&text).map_err(|e| e.to_string())
     }
 
     pub fn set_palette(&self, theme: &str, colors: &HashMap<String, String>) -> Result<Config, String> {
@@ -591,4 +653,63 @@ mod tests {
         store.set_palette("dark", &updated.colors).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn acrylic_opacity_parse_valid_invalid_and_template_comment() {
+        let missing: Config = json5::from_str(DEFAULT_SETTINGS_TEMPLATE).unwrap();
+        assert_eq!(missing.acrylic_opacity_valid(), None);
+        assert_eq!(missing.acrylic_opacity_invalid_raw(), None);
+        assert!(DEFAULT_SETTINGS_TEMPLATE.contains("acrylic_opacity"));
+        assert!(DEFAULT_SETTINGS_TEMPLATE.contains("0.60–0.95"));
+        assert!(DEFAULT_SETTINGS_TEMPLATE.contains("深色 0.80"));
+        assert!(DEFAULT_SETTINGS_TEMPLATE.contains("浅色 0.85"));
+
+        let ok: Config = json5::from_str(r#"{"acrylic_opacity": 0.72}"#).unwrap();
+        assert!((ok.acrylic_opacity_valid().unwrap() - 0.72).abs() < 1e-6);
+        assert_eq!(ok.acrylic_opacity_invalid_raw(), None);
+        let min: Config = json5::from_str(r#"{"acrylic_opacity": 0.60}"#).unwrap();
+        assert!((min.acrylic_opacity_valid().unwrap() - 0.60).abs() < 1e-6);
+        let max: Config = json5::from_str(r#"{"acrylic_opacity": 0.95}"#).unwrap();
+        assert!((max.acrylic_opacity_valid().unwrap() - 0.95).abs() < 1e-6);
+
+        for raw in [
+            r#"{"acrylic_opacity": 0.59}"#,
+            r#"{"acrylic_opacity": 0.96}"#,
+            r#"{"acrylic_opacity": "0.8"}"#,
+            r#"{"acrylic_opacity": true}"#,
+        ] {
+            let cfg: Config = json5::from_str(raw).unwrap();
+            assert_eq!(cfg.acrylic_opacity_valid(), None, "{raw}");
+            assert!(cfg.acrylic_opacity_invalid_raw().is_some(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn set_material_with_opacity_keeps_comments_own_write_and_opaque_keeps_it() {
+        let dir = std::env::temp_dir().join(format!("xon-opacity-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ConfigStore::new(dir.clone());
+        store.write_default_template().unwrap();
+
+        let updated = store.set_material_with_opacity("acrylic", Some(0.88)).unwrap();
+        assert_eq!(updated.material, "acrylic");
+        assert!((updated.acrylic_opacity_valid().unwrap() - 0.88).abs() < 1e-6);
+        let text = std::fs::read_to_string(store.settings_path()).unwrap();
+        assert!(store.is_own_write(&text));
+        assert!(text.contains("// 窗口材质"), "material comment survives: {text}");
+        assert!(text.contains("Acrylic 材质浓度"), "opacity comment survives: {text}");
+        assert!(text.contains("\"acrylic_opacity\": 0.88"), "{text}");
+
+        assert!(store.set_material_with_opacity("acrylic", Some(0.50)).is_err());
+        let text_after_err = std::fs::read_to_string(store.settings_path()).unwrap();
+        assert_eq!(text_after_err, text, "invalid opacity must not write");
+
+        let back = store.set_material("opaque").unwrap();
+        assert_eq!(back.material, "opaque");
+        assert!((back.acrylic_opacity_valid().unwrap() - 0.88).abs() < 1e-6);
+        let text = std::fs::read_to_string(store.settings_path()).unwrap();
+        assert!(store.is_own_write(&text));
+        assert!(text.contains("\"acrylic_opacity\": 0.88"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

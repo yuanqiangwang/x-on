@@ -4,6 +4,7 @@
 //! No HWND, no Win32, no side effects — the native layer only executes the
 //! resulting `ViewState` (resize, icon requests, draw).
 
+use crate::config::MaterialPref;
 use crate::layout::logical_height;
 use crate::matcher::AppMatcher;
 use crate::slash::{filter_commands, filter_options, CommandAction, CommandDef};
@@ -48,6 +49,9 @@ pub struct FooterView {
     pub active_cmd: bool,
     pub has_valid_selection: bool,
     pub browsing: bool,
+    /// True only while the Acrylic material row is selected under `/theme`:
+    /// the footer then advertises that ←/→ adjusts the opacity preview.
+    pub acrylic_adjust: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -80,6 +84,8 @@ pub struct ViewParams<'a> {
     pub matcher: &'a AppMatcher,
     pub is_option_current: &'a dyn Fn(&CommandAction) -> bool,
     pub has_icon: &'a dyn Fn(&str) -> bool,
+    /// Effective Acrylic concentration shown in the dynamic Acrylic row label, in percent.
+    pub acrylic_percent: u32,
 }
 
 impl ViewState {
@@ -166,10 +172,21 @@ pub fn derive_view(p: &ViewParams<'_>) -> ViewState {
                 row_count = opts.len();
                 for (i, o) in opts.iter().enumerate() {
                     let is_cur = (p.is_option_current)(&o.action);
-                    let sub = if is_cur { format!("当前 · {}", o.hint) } else { o.hint.clone() };
+                    let is_acrylic = o.action.material_pref() == Some(MaterialPref::Acrylic);
+                    let label = if is_acrylic {
+                        format!("{}（浓度 {}%）", o.display_label(), p.acrylic_percent)
+                    } else {
+                        o.display_label().to_string()
+                    };
+                    let hint = if is_acrylic {
+                        format!("{} · ←→ 调浓度", o.hint)
+                    } else {
+                        o.hint.clone()
+                    };
+                    let sub = if is_cur { format!("当前 · {hint}") } else { hint };
                     rows.push(ViewRow {
                         idx: i,
-                        name: o.display_label().to_string(),
+                        name: label,
                         sub: Some(sub),
                         sub_current: is_cur,
                         selected: p.selected == i as i32,
@@ -283,6 +300,7 @@ pub fn derive_view(p: &ViewParams<'_>) -> ViewState {
         None
     };
 
+    let acrylic_adjust = preview_target.as_ref().and_then(|a| a.material_pref()) == Some(MaterialPref::Acrylic);
     let footer = FooterView {
         show_list,
         no_hits,
@@ -290,6 +308,7 @@ pub fn derive_view(p: &ViewParams<'_>) -> ViewState {
         active_cmd: active_cmd.is_some(),
         has_valid_selection: row_count > 0 && selected >= 0 && (selected as usize) < row_count,
         browsing: p.browsing,
+        acrylic_adjust,
     };
     let target_height = logical_height(show_list, rows.len());
 
@@ -356,6 +375,7 @@ mod tests {
             matcher: &m,
             is_option_current: &no_current,
             has_icon: &has_icon,
+            acrylic_percent: 80,
         });
 
         assert!(state.show_list);
@@ -397,6 +417,7 @@ mod tests {
             matcher: &m,
             is_option_current: &no_current,
             has_icon: &no_icon,
+            acrylic_percent: 80,
         });
         assert!(!state.show_list);
         assert!(!state.no_hits);
@@ -422,6 +443,7 @@ mod tests {
             matcher: &m,
             is_option_current: &no_current,
             has_icon: &no_icon,
+            acrylic_percent: 80,
         });
         assert_eq!(state.row_count, 5);
         assert_eq!(state.selected, -1);
@@ -443,6 +465,7 @@ mod tests {
             matcher: &m,
             is_option_current: &no_current,
             has_icon: &no_icon,
+            acrylic_percent: 80,
         });
         assert_eq!(state.row_count, 1);
         assert_eq!(state.selected, 0);
@@ -468,6 +491,7 @@ mod tests {
             matcher: &m,
             is_option_current: &current_dark,
             has_icon: &no_icon,
+            acrylic_percent: 80,
         });
         assert_eq!(state.row_count, 11);
         assert_eq!(state.active_cmd.as_deref(), Some("theme"));
@@ -492,6 +516,7 @@ mod tests {
             matcher: &m,
             is_option_current: &no_current,
             has_icon: &no_icon,
+            acrylic_percent: 80,
         });
         assert_eq!(state.preview_target, Some(CommandAction::ThemePref(ThemePref::Auto)));
 
@@ -521,6 +546,7 @@ mod tests {
             matcher: &m,
             is_option_current: &committed_acrylic,
             has_icon: &no_icon,
+            acrylic_percent: 80,
         });
         assert_eq!(state.row_count, 11);
         assert_eq!(
@@ -528,10 +554,31 @@ mod tests {
             Some(CommandAction::Material(crate::config::MaterialPref::Acrylic))
         );
         assert_eq!(state.preview_target.as_ref().and_then(|a| a.theme_choice()), None);
-        assert_eq!(state.rows[10].sub.as_deref(), Some("当前 · 半透明毛玻璃"));
+        assert_eq!(state.rows[10].name, "材质 · Acrylic（浓度 80%）");
+        assert_eq!(state.rows[10].sub.as_deref(), Some("当前 · 半透明毛玻璃 · ←→ 调浓度"));
         assert!(state.rows[10].sub_current);
         assert_eq!(state.rows[9].sub.as_deref(), Some("默认不透明底"));
         assert!(!state.rows[9].sub_current);
+        assert!(state.footer.acrylic_adjust);
+        // Selecting a non-Acrylic row clears the footer hint.
+        let mut state = state;
+        state.select(9);
+        let state = derive_view(&ViewParams {
+            query: "/theme",
+            selected: 9,
+            browsing: false,
+            active_cmd: Some("theme"),
+            hover_row: None,
+            max_rows: 12,
+            commands: &commands,
+            matcher: &m,
+            is_option_current: &committed_acrylic,
+            has_icon: &no_icon,
+            acrylic_percent: 72,
+        });
+        assert_eq!(state.rows[10].name, "材质 · Acrylic（浓度 72%）");
+        assert!(!state.footer.acrylic_adjust);
+        assert_eq!(state.rows[9].sub.as_deref(), Some("默认不透明底"));
     }
 
     impl ViewAction {
@@ -558,6 +605,7 @@ mod tests {
             matcher: &m,
             is_option_current: &no_current,
             has_icon: &no_icon,
+            acrylic_percent: 80,
         });
         assert_eq!(state.active_cmd, None);
         assert!(!state.footer.active_cmd);
@@ -582,6 +630,7 @@ mod tests {
             matcher: &m,
             is_option_current: &no_current,
             has_icon: &no_icon,
+            acrylic_percent: 80,
         });
         assert!(no_hits.show_list && no_hits.no_hits);
         assert_eq!(no_hits.row_count, 0);
@@ -605,6 +654,7 @@ mod tests {
             matcher: &m_empty,
             is_option_current: &no_current,
             has_icon: &no_icon,
+            acrylic_percent: 80,
         });
         assert!(browsing.show_list && browsing.no_hits);
         assert_eq!(browsing.empty_note.as_deref(), Some("暂无条目 · 用托盘菜单添加便携应用"));
@@ -622,6 +672,7 @@ mod tests {
             matcher: &m,
             is_option_current: &no_current,
             has_icon: &no_icon,
+            acrylic_percent: 80,
         });
         assert_eq!(no_opt.row_count, 0);
         assert_eq!(no_opt.empty_note.as_deref().map(|s| s.starts_with("无匹配 · 可选 ")), Some(true));
@@ -640,6 +691,7 @@ mod tests {
             matcher: &m,
             is_option_current: &no_current,
             has_icon: &no_icon,
+            acrylic_percent: 80,
         });
         assert_eq!(unknown.row_count, 0);
         assert_eq!(unknown.empty_note.as_deref(), Some("无此指令 · 退格查看全部指令"));
@@ -666,6 +718,7 @@ mod tests {
             matcher: &m,
             is_option_current: &no_current,
             has_icon: &no_icon,
+            acrylic_percent: 80,
         });
         assert!(state.show_list && !state.no_hits);
         assert_eq!(state.row_count, 2);
@@ -687,6 +740,7 @@ mod tests {
             matcher: &m,
             is_option_current: &no_current,
             has_icon: &no_icon,
+            acrylic_percent: 80,
         });
         assert_eq!(state.row_count, 2);
         assert_eq!(state.rows.len(), 2);
