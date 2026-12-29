@@ -23,7 +23,7 @@ fn is_cjk(ch: char) -> bool {
     matches!(ch, '\u{4e00}'..='\u{9fff}' | '\u{3400}'..='\u{4dbf}' | '\u{f900}'..='\u{faff}')
 }
 
-fn contains_cjk(s: &str) -> bool {
+pub(crate) fn contains_cjk(s: &str) -> bool {
     s.chars().any(is_cjk)
 }
 
@@ -49,7 +49,7 @@ pub struct PinyinFields {
 
 pub type SyllabizeFn = dyn Fn(&str) -> Vec<String> + Send + Sync;
 
-fn compute_pinyin(name: &str, syllabize: &SyllabizeFn) -> PinyinFields {
+pub(crate) fn compute_pinyin(name: &str, syllabize: &SyllabizeFn) -> PinyinFields {
     let mut full = String::new();
     let mut init = String::new();
 
@@ -192,10 +192,15 @@ fn weight_cmp(a: f64, b: f64) -> std::cmp::Ordering {
 }
 
 #[derive(Clone, Debug)]
-struct ScoredFields {
-    tier: u32,
-    len: usize,
-    literal: bool,
+pub(crate) struct ScoredFields {
+    pub tier: u32,
+    pub len: usize,
+    pub literal: bool,
+}
+
+/// Score one text field using the shared pinyin three-way matcher.
+pub(crate) fn pinyin_fields(text: &str) -> PinyinFields {
+    compute_pinyin(text, &|run: &str| pinyin::syllabize(run))
 }
 
 pub struct AppMatcher {
@@ -285,6 +290,10 @@ impl AppMatcher {
     }
 
     fn rank_matches(&self, t: &str) -> Vec<usize> {
+        self.ranked_rows(t).into_iter().map(|r| r.0).collect()
+    }
+
+    fn ranked_rows(&self, t: &str) -> Vec<(usize, u32, usize, f64, bool)> {
         let qp = compute_pinyin(t, &*self.syllabize);
         let mut literal: Vec<(usize, u32, usize, f64, bool)> = Vec::new();
         let mut pinyin_hits: Vec<(usize, u32, usize, f64, bool)> = Vec::new();
@@ -314,7 +323,35 @@ impl AppMatcher {
                 .then_with(|| weight_cmp(x.3, y.3))
                 .then(x.1.cmp(&y.1))
         });
-        pool.into_iter().map(|r| r.0).collect()
+        pool
+    }
+
+    /// Same ordering as `search`, with the raw sort fields exposed for merging
+    /// heterogeneous result pools (apps + snippets) in the view layer.
+    pub fn search_scored(&self, query: &str) -> Vec<(usize, u32, usize, f64)> {
+        let t = js_trim(query).to_lowercase();
+        if t.is_empty() {
+            return self
+                .ranked
+                .iter()
+                .map(|&i| {
+                    let w = self.weights.get(&self.apps[i].launch_path).copied().unwrap_or(0.0);
+                    (i, 0, 0, w)
+                })
+                .collect();
+        }
+        let map = |rows: Vec<(usize, u32, usize, f64, bool)>| -> Vec<(usize, u32, usize, f64)> {
+            rows.into_iter().map(|(i, tier, len, w, _)| (i, tier, len, w)).collect()
+        };
+        let raw = self.ranked_rows(&t);
+        if !raw.is_empty() {
+            return map(raw);
+        }
+        let clean = denoise_query(&t);
+        if !clean.is_empty() && clean != t {
+            return map(self.ranked_rows(&clean));
+        }
+        Vec::new()
     }
 
     pub fn frequent(&self, limit: usize) -> Vec<usize> {
@@ -348,7 +385,7 @@ impl AppMatcher {
     }
 }
 
-fn score_entry(raw: &str, f: &PinyinFields, t: &str, qfull: &str, qinit: &str) -> Option<ScoredFields> {
+pub(crate) fn score_entry(raw: &str, f: &PinyinFields, t: &str, qfull: &str, qinit: &str) -> Option<ScoredFields> {
     let name = raw.to_lowercase();
     let full = if f.full.is_empty() { name.clone() } else { f.full.clone() };
     let init = f.init.as_str();

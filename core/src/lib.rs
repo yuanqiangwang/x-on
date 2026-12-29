@@ -16,6 +16,7 @@ pub mod palettes;
 pub mod pinyin;
 pub mod portable;
 pub mod slash;
+pub mod snippets;
 pub mod store;
 pub mod system;
 pub mod theme;
