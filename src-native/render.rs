@@ -105,13 +105,14 @@ pub(crate) fn force_opaque_alpha(pixels: &mut [u32]) {
 }
 
 /// Named Acrylic tint alpha for the `bg` token (17 token definitions stay unchanged).
-/// Dark uses 0.80 (204): DWM `DWMSBT_TRANSIENTWINDOW` already applies its system tint/luminosity
-/// over the blurred desktop (measured saturated plates transmit ~15–20% color at alpha 0.80),
-/// leaving wallpapers legible as soft blur while muted/footer text sits on a dark backdrop.
-/// Light uses 0.88 (~224) because light `muted` (#5b6b60) over dark blurred wallpapers needs a
-/// higher floor luminance contrast margin than dark theme does.
-pub const ACRYLIC_BG_ALPHA_DARK: f32 = 0.80;
-pub const ACRYLIC_BG_ALPHA_LIGHT: f32 = 0.88;
+/// Tuned by measuring `muted` WCAG contrast on saturated fancy-wallpaper blur patches:
+/// - Dark 0.80 / 0.84 / 0.88 measured muted CR ~3.8 / 4.1 / 4.4 because the residual transmission
+///   of bright DWM blur raised tint luminance from ~14 to ~22; 0.91 brings local patches to >=4.5
+///   while `DWMSBT_TRANSIENTWINDOW` still renders visible soft blurred wallpaper color fields.
+/// - Light 0.91 (~232): light `muted` (#5b6b60) and ocean muted (#708ba0 on light) need a high
+///   floor luminance over bright/dark multicolored blur; 0.91 measured CR ~4.55–4.99 on samples.
+pub const ACRYLIC_BG_ALPHA_DARK: f32 = 0.91;
+pub const ACRYLIC_BG_ALPHA_LIGHT: f32 = 0.91;
 
 pub fn acrylic_bg_alpha(dark: bool) -> f32 {
     if dark { ACRYLIC_BG_ALPHA_DARK } else { ACRYLIC_BG_ALPHA_LIGHT }
