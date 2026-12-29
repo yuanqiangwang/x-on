@@ -187,9 +187,10 @@ impl Renderer {
         let (rendered, _, visual_caret) = edit.rendered();
         let text = String::from_utf16_lossy(&rendered);
         let widths = self.text.prefix_widths(FontId::Input, &text);
-        let pos = visual_caret.min(widths.len().saturating_sub(1));
-        let x = INPUT_X - self.scroll_x + widths[pos];
-        (x.clamp(20.0, WIN_W - 24.0), 48.0)
+        let pos = visual_caret.min(rendered.len());
+        let x = INPUT_X - self.scroll_x + widths.get(pos).copied().unwrap_or(0.0);
+        // Match the drawn caret's top-left (top=17, bottom=39 in render()).
+        (x.clamp(20.0, WIN_W - 24.0), 17.0)
     }
 
     pub fn hit_test_input(&self, edit: &EditBuffer, x_dip: f32, _y_dip: f32) -> usize {

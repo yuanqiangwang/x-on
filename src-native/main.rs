@@ -47,9 +47,9 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::Ime::{
     ImmGetCompositionStringW, ImmGetContext, ImmGetOpenStatus, ImmNotifyIME, ImmReleaseContext,
-    ImmSetCandidateWindow, ImmSetCompositionFontW, ImmSetCompositionWindow, CANDIDATEFORM,
-    COMPOSITIONFORM, CPS_CANCEL, CFS_CANDIDATEPOS, CFS_FORCE_POSITION, CS_INSERTCHAR, CS_NOMOVECARET,
-    GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, IMN_SETCANDIDATEPOS, ISC_SHOWUICOMPOSITIONWINDOW,
+    ImmSetCompositionFontW, ImmSetCompositionWindow, COMPOSITIONFORM,
+    CPS_CANCEL, CFS_POINT, CS_INSERTCHAR, CS_NOMOVECARET,
+    GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, ISC_SHOWUICOMPOSITIONWINDOW,
     NI_COMPOSITIONSTR, HIMC, IME_COMPOSITION_STRING,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -931,11 +931,11 @@ impl App {
     }
 
     fn ime_anchor_dip(&self) -> (f32, f32) {
-        let x = self.renderer
+        // Only report the caret location to the IME; candidate placement stays native.
+        self.renderer
             .as_ref()
-            .map(|r| r.caret_client_dip(&self.edit).0)
-            .unwrap_or(INPUT_X);
-        (x, (self.logical_h - 10.0).max(60.0))
+            .map(|r| r.caret_client_dip(&self.edit))
+            .unwrap_or((INPUT_X, 17.0))
     }
 
     fn after_modal(&self, hwnd: HWND) {
@@ -1056,8 +1056,9 @@ impl App {
         let Ok(cfg) = json5::from_str::<xon_core::config::Config>(&text) else { return };
 
         if cfg.autostart != self.applied_autostart {
-            if xon_core::autostart::apply(cfg.autostart).is_ok() {
-                self.applied_autostart = cfg.autostart;
+            match xon_core::autostart::apply(cfg.autostart) {
+                Ok(()) => self.applied_autostart = cfg.autostart,
+                Err(e) => self.trace("autostart_apply_err", &e),
             }
         }
         let mut rebuild = false;
@@ -1227,21 +1228,17 @@ unsafe fn update_ime_position(hwnd: HWND, cursor: (f32, f32), dpi: f32) {
     let px = (cursor.0 * scale).round() as i32;
     let py = (cursor.1 * scale).round() as i32;
     let comp_form = COMPOSITIONFORM {
-        dwStyle: CFS_FORCE_POSITION,
+        // CFS_POINT is the system default: lets IME adjust using caret position and client area.
+        dwStyle: CFS_POINT,
         ptCurrentPos: POINT { x: px, y: py },
         rcArea: cr,
     };
     let ok_comp = ImmSetCompositionWindow(himc, &comp_form);
-    let cand = CANDIDATEFORM {
-        dwIndex: 0,
-        dwStyle: CFS_CANDIDATEPOS,
-        ptCurrentPos: POINT { x: px, y: py },
-        rcArea: RECT::default(),
-    };
-    let ok_cand = ImmSetCandidateWindow(himc, &cand);
+    // Do not override candidate window position; IME places it relative to composition/caret.
     let _ = ImmReleaseContext(hwnd, himc);
-    let _ = (ok_comp, ok_cand);
-    let _ = CreateCaret(hwnd, Default::default(), 1, (-(18.0 * scale).round() as i32).max(1) as i32);
+    let _ = ok_comp;
+    let caret_h = (22.0 * scale).round().max(1.0) as i32;
+    let _ = CreateCaret(hwnd, Default::default(), 1, caret_h);
     let _ = SetCaretPos(px, py);
 }
 
@@ -1680,12 +1677,7 @@ unsafe extern "system" fn wnd_proc(
             state.after_edit(hwnd, true, "ime_end");
             LRESULT(0)
         }
-        WM_IME_NOTIFY => {
-            if wparam.0 as u32 == IMN_SETCANDIDATEPOS {
-                return LRESULT(0);
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
+        WM_IME_NOTIFY => DefWindowProcW(hwnd, msg, wparam, lparam),
         WM_IME_CHAR => LRESULT(0),
         WM_KEYDOWN => handle_key_down(hwnd, state, wparam.0 as u32, msg, wparam, lparam)
             .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam)),
@@ -2182,6 +2174,19 @@ fn main() {
         let (index_req_tx, index_req_rx) = std::sync::mpsc::channel::<xon_core::config::SourcesConfig>();
 
         let mut app = Box::new(App::new(store, cfg, system_theme, icon_queue.clone(), icon_results.clone(), index_req_tx, dpi));
+        // Reconcile the Run key with current_exe() on every startup so moving or
+        // rebuilding the exe updates the registered path even when `autostart` stays true.
+        // Does not touch an existing StartupApproved value (respects Task Manager disable).
+        app.applied_autostart = match xon_core::autostart::reconcile(app.cfg.autostart) {
+            Ok(()) => {
+                app.trace("autostart_sync", &format!("autostart={}", app.cfg.autostart));
+                app.cfg.autostart
+            }
+            Err(e) => {
+                app.trace("autostart_sync_err", &e);
+                !app.cfg.autostart
+            }
+        };
         let app_ptr = (&mut *app) as *mut App as *const c_void;
         let hwnd = match CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,

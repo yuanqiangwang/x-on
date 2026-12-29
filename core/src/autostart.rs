@@ -4,8 +4,8 @@
 mod imp {
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-        KEY_SET_VALUE, REG_BINARY, REG_SZ,
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY, REG_SAM_FLAGS, REG_SZ,
     };
 
     const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -18,7 +18,7 @@ mod imp {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn open_subkey(sub: &str) -> Result<HKEY, String> {
+    fn open_subkey_access(sub: &str, access: REG_SAM_FLAGS) -> Result<HKEY, String> {
         unsafe {
             let mut hkey = HKEY::default();
             let wsub = wide(sub);
@@ -26,7 +26,7 @@ mod imp {
                 HKEY_CURRENT_USER,
                 PCWSTR(wsub.as_ptr()),
                 None,
-                KEY_SET_VALUE,
+                access,
                 &mut hkey,
             );
             if rc.0 != 0 {
@@ -36,7 +36,11 @@ mod imp {
         }
     }
 
-    pub fn enable(app_path: &str) -> Result<(), String> {
+    fn open_subkey(sub: &str) -> Result<HKEY, String> {
+        open_subkey_access(sub, KEY_SET_VALUE)
+    }
+
+    fn write_run_value(app_path: &str) -> Result<(), String> {
         let cmdline = if app_path.contains(' ') {
             format!("\"{app_path}\" {AUTOSTART_ARGS}")
         } else {
@@ -52,10 +56,22 @@ mod imp {
             if rc.0 != 0 {
                 return Err(format!("RegSetValueExW failed ({})", rc.0));
             }
-            // StartupApproved enabled state ([2, 0, ...] = enabled) like auto-launch does.
-            if let Ok(hkey2) = open_subkey(STARTUP_APPROVED_KEY) {
-                let approved = [2u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-                let _ = RegSetValueExW(hkey2, PCWSTR(name.as_ptr()), None, REG_BINARY, Some(&approved));
+        }
+        Ok(())
+    }
+
+    // StartupApproved enabled state ([2, 0, ...] = enabled) like auto-launch does.
+    unsafe fn write_approved_enabled(hkey: HKEY, name: PCWSTR) {
+        let approved = [2u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let _ = RegSetValueExW(hkey, name, None, REG_BINARY, Some(&approved));
+    }
+
+    pub fn enable(app_path: &str) -> Result<(), String> {
+        write_run_value(app_path)?;
+        let name = wide(VALUE_NAME);
+        if let Ok(hkey2) = open_subkey(STARTUP_APPROVED_KEY) {
+            unsafe {
+                write_approved_enabled(hkey2, PCWSTR(name.as_ptr()));
                 let _ = RegCloseKey(hkey2);
             }
         }
@@ -76,22 +92,65 @@ mod imp {
         Ok(())
     }
 
+    fn current_exe_string() -> Result<String, String> {
+        std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Explicit in-app toggle: re-enables StartupApproved as well.
     pub fn apply(want: bool) -> Result<(), String> {
         if want {
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            enable(&exe.to_string_lossy())
+            enable(&current_exe_string()?)
         } else {
             disable()
         }
     }
+
+    /// Startup reconciliation: fixes the Run command path without overriding a
+    /// disable choice made externally (e.g. Windows Task Manager -> Startup apps).
+    pub fn reconcile(want: bool) -> Result<(), String> {
+        if !want {
+            return disable();
+        }
+        write_run_value(&current_exe_string()?)?;
+        unsafe {
+            let name = wide(VALUE_NAME);
+            let wname = PCWSTR(name.as_ptr());
+            if let Ok(hkey) =
+                open_subkey_access(STARTUP_APPROVED_KEY, KEY_SET_VALUE | KEY_QUERY_VALUE)
+            {
+                let mut buf = [0u8; 32];
+                let mut len = buf.len() as u32;
+                let rc = RegQueryValueExW(
+                    hkey,
+                    wname,
+                    None,
+                    None,
+                    Some(buf.as_mut_ptr()),
+                    Some(&mut len),
+                );
+                // Only set enabled if the value does not exist yet (rc == 2 = not found).
+                if rc.0 == 2 {
+                    write_approved_enabled(hkey, wname);
+                }
+                let _ = RegCloseKey(hkey);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
-pub use imp::{apply, AUTOSTART_ARGS};
+pub use imp::{apply, reconcile, AUTOSTART_ARGS};
 
 #[cfg(not(windows))]
 pub const AUTOSTART_ARGS: &str = "--autostart";
 #[cfg(not(windows))]
 pub fn apply(_want: bool) -> Result<(), String> {
+    Ok(())
+}
+#[cfg(not(windows))]
+pub fn reconcile(_want: bool) -> Result<(), String> {
     Ok(())
 }
