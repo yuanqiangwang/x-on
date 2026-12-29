@@ -1,6 +1,6 @@
 [package]
 name = "xon-core"
-version = "0.10.0"
+version = "0.20.1"
 edition = "2021"
 license = "MIT"
 description = "xon core logic: config, pinyin matcher, frecency, index sources, themes"

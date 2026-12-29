@@ -5,7 +5,7 @@ resolver = "2"
 
 [package]
 name = "xon"
-version = "0.10.0"
+version = "0.20.1"
 description = "Xon — 纯粹的 Windows 启动器（原生 Win32 版）"
 authors = ["游游先生"]
 edition = "2021"

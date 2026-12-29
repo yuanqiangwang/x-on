@@ -829,7 +829,7 @@ dependencies = [
 
 [[package]]
 name = "xon"
-version = "0.10.0"
+version = "0.20.1"
 dependencies = [
  "embed-resource",
  "json5",
@@ -842,7 +842,7 @@ dependencies = [
 
 [[package]]
 name = "xon-core"
-version = "0.10.0"
+version = "0.20.1"
 dependencies = [
  "base64",
  "json5",
