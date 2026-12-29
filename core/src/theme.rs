@@ -280,7 +280,7 @@ impl ThemeModule {
                 crate::palettes::find_palette(id).is_some() && self.current_palette() == *id
             }
             CommandAction::DefaultColors => self.current_palette() == "default",
-            CommandAction::OpenConfig => false,
+            CommandAction::OpenConfig | CommandAction::Material(_) => false,
         }
     }
 

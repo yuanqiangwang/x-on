@@ -1,30 +1,39 @@
 //! `/` command table & filtering — port of `src/commands.ts` (data + pure rules only).
 
+use crate::config::MaterialPref;
 use crate::palettes::PALETTES;
 use crate::theme::{ThemeChoice, ThemePref};
 
 /// Structured intent carried by commands and their options.
 ///
 /// Search keys and display labels live on `CommandOption`; this type carries only
-/// what executing or previewing an item should do. Material variants join this
-/// enum alongside the theme actions (without string re-parsing at dispatch).
+/// what executing or previewing an item should do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandAction {
     ThemePref(ThemePref),
     Palette(String), // palette id
     DefaultColors,
     OpenConfig,
+    Material(MaterialPref),
 }
 
 impl CommandAction {
     /// Theme choice for preview/commit of theme-related actions; `None` for actions
-    /// that do not drive theme preview (e.g. opening settings).
+    /// that do not drive theme preview (e.g. opening settings or switching material).
     pub fn theme_choice(&self) -> Option<ThemeChoice> {
         match self {
             CommandAction::ThemePref(pref) => Some(ThemeChoice::Theme(pref.as_str().to_string())),
             CommandAction::Palette(id) => Some(ThemeChoice::Palette(id.clone())),
             CommandAction::DefaultColors => Some(ThemeChoice::Default),
-            CommandAction::OpenConfig => None,
+            CommandAction::OpenConfig | CommandAction::Material(_) => None,
+        }
+    }
+
+    /// Material preference for preview/commit of material actions; `None` otherwise.
+    pub fn material_pref(&self) -> Option<MaterialPref> {
+        match self {
+            CommandAction::Material(m) => Some(*m),
+            _ => None,
         }
     }
 }
@@ -97,6 +106,18 @@ pub fn build_commands() -> Vec<CommandDef> {
         emoji: "🎨".to_string(),
         action: CommandAction::DefaultColors,
     });
+    for (key, label, hint, emoji, m) in [
+        ("opaque", "材质 · 不透明", "默认不透明底", "⬜", MaterialPref::Opaque),
+        ("acrylic", "材质 · Acrylic", "半透明毛玻璃", "💠", MaterialPref::Acrylic),
+    ] {
+        theme_opts.push(CommandOption {
+            search_key: key.to_string(),
+            label: Some(label.to_string()),
+            hint: hint.to_string(),
+            emoji: emoji.to_string(),
+            action: CommandAction::Material(m),
+        });
+    }
 
     vec![
         CommandDef {
@@ -180,7 +201,7 @@ mod tests {
         assert_eq!(cmds.iter().map(|c| c.name).collect::<Vec<_>>(), ["theme", "light", "dark", "auto", "config"]);
         assert_eq!(cmds[0].action, None);
         assert!(cmds[0].has_options());
-        assert_eq!(cmds[0].options.len(), 3 + 5 + 1);
+        assert_eq!(cmds[0].options.len(), 3 + 5 + 1 + 2);
 
         for (c, want) in cmds[1..].iter().zip([
             CommandAction::ThemePref(ThemePref::Light),
@@ -227,28 +248,51 @@ mod tests {
             assert_eq!(o.action.theme_choice(), Some(ThemeChoice::Palette(p.id.to_string())));
         }
 
-        let last = &opts[opts.len() - 1];
-        assert_eq!(last.search_key, "default");
-        assert_eq!(last.display_label(), "默认配色");
-        assert_eq!(last.hint, "主题默认值");
-        assert_eq!(last.emoji, "🎨");
-        assert_eq!(last.action, CommandAction::DefaultColors);
-        assert_eq!(last.action.theme_choice(), Some(ThemeChoice::Default));
+        let default_opt = &opts[8];
+        assert_eq!(default_opt.search_key, "default");
+        assert_eq!(default_opt.display_label(), "默认配色");
+        assert_eq!(default_opt.hint, "主题默认值");
+        assert_eq!(default_opt.emoji, "🎨");
+        assert_eq!(default_opt.action, CommandAction::DefaultColors);
+        assert_eq!(default_opt.action.theme_choice(), Some(ThemeChoice::Default));
+
+        let expected_tail = [
+            ("opaque", "材质 · 不透明", "默认不透明底", "⬜", MaterialPref::Opaque),
+            ("acrylic", "材质 · Acrylic", "半透明毛玻璃", "💠", MaterialPref::Acrylic),
+        ];
+        for (j, (key, label, hint, emoji, mat)) in expected_tail.into_iter().enumerate() {
+            let o = &opts[9 + j];
+            assert_eq!(o.search_key, key);
+            assert_eq!(o.display_label(), label);
+            assert_eq!(o.hint, hint);
+            assert_eq!(o.emoji, emoji);
+            assert_eq!(o.action, CommandAction::Material(mat));
+            assert_eq!(o.action.material_pref(), Some(mat));
+            assert_eq!(o.action.theme_choice(), None);
+        }
         assert_eq!(CommandAction::OpenConfig.theme_choice(), None);
+        assert_eq!(CommandAction::OpenConfig.material_pref(), None);
     }
 
     #[test]
     fn filter_options_prefix_only() {
         let cmds = build_commands();
         let opts = &cmds[0].options;
-        let ocean = filter_options(opts, "o");
+        let ocean = filter_options(opts, "oc");
         assert_eq!(ocean.len(), 1);
         assert_eq!(ocean[0].search_key, "ocean");
+        let o_prefix = filter_options(opts, "o");
+        assert_eq!(o_prefix.len(), 2);
+        assert_eq!(o_prefix[0].search_key, "ocean");
+        assert_eq!(o_prefix[1].search_key, "opaque");
         assert_eq!(ocean[0].action, CommandAction::Palette("ocean".into()));
         assert!(filter_options(opts, "ark").is_empty()); // dark contains "ark" but prefix filter rejects
         assert_eq!(filter_options(opts, "OCE")[0].search_key, "ocean"); // case-insensitive
         assert_eq!(filter_options(opts, "深")[0].search_key, "ocean"); // 深 prefixes 深海蓝
         assert_eq!(filter_options(opts, "深海")[0].search_key, "ocean");
         assert_eq!(filter_options(opts, "  ")[0].search_key, "auto"); // whitespace-only query -> all options
+        assert_eq!(filter_options(opts, "ac")[0].action, CommandAction::Material(MaterialPref::Acrylic));
+        assert_eq!(filter_options(opts, "opaque")[0].action, CommandAction::Material(MaterialPref::Opaque));
+        assert_eq!(filter_options(opts, "材质").len(), 2);
     }
 }

@@ -60,6 +60,12 @@ pub struct Renderer {
     ulw_bits: *mut c_void,
     ulw_w: i32,
     ulw_h: i32,
+    acrylic: bool,
+    dark_theme: bool,
+    solid_buf: PremulBuf,
+    shape_buf: PremulBuf,
+    mask_buf: PremulBuf,
+    overlay_target: Option<IDWriteBitmapRenderTarget>,
     bitmaps: HashMap<String, (HBITMAP, i32, i32)>,
 }
 
@@ -68,6 +74,10 @@ impl Drop for Renderer {
         unsafe {
             self.release_buffer();
             self.release_ulw();
+            self.solid_buf.release();
+            self.shape_buf.release();
+            self.mask_buf.release();
+            self.overlay_target = None;
             self.clear_bitmaps();
             if !self.bmp_dc.0.is_null() {
                 let _ = DeleteDC(self.bmp_dc);
@@ -91,6 +101,179 @@ pub(crate) fn blend_rgb(c: [f32; 4], bg: [f32; 4]) -> (u8, u8, u8) {
 pub(crate) fn force_opaque_alpha(pixels: &mut [u32]) {
     for p in pixels {
         *p |= 0xFF00_0000;
+    }
+}
+
+/// Named Acrylic tint alpha for the `bg` token (17 token definitions stay unchanged).
+/// Dark uses 0.80 (204): DWM `DWMSBT_TRANSIENTWINDOW` already applies its system tint/luminosity
+/// over the blurred desktop (measured saturated plates transmit ~15–20% color at alpha 0.80),
+/// leaving wallpapers legible as soft blur while muted/footer text sits on a dark backdrop.
+/// Light uses 0.88 (~224) because light `muted` (#5b6b60) over dark blurred wallpapers needs a
+/// higher floor luminance contrast margin than dark theme does.
+pub const ACRYLIC_BG_ALPHA_DARK: f32 = 0.80;
+pub const ACRYLIC_BG_ALPHA_LIGHT: f32 = 0.88;
+
+pub fn acrylic_bg_alpha(dark: bool) -> f32 {
+    if dark { ACRYLIC_BG_ALPHA_DARK } else { ACRYLIC_BG_ALPHA_LIGHT }
+}
+
+/// Pack straight RGBA (0..1) into premultiplied little-endian `0xAARRGGBB` (BGRA bytes in memory),
+/// scaled additionally by `cov` (0..1). Always satisfies `r,g,b <= a`.
+pub(crate) fn premul_u32(c: [f32; 4], cov: f32) -> u32 {
+    let a = (c[3].clamp(0.0, 1.0) * cov.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let ch = |v: f32| ((v.clamp(0.0, 1.0) * a as f32).round() as u32).min(a);
+    (a << 24) | (ch(c[0]) << 16) | (ch(c[1]) << 8) | ch(c[2])
+}
+
+/// Premultiplied source-over: `top` over `bot` (both premultiplied `0xAARRGGBB`).
+pub(crate) fn over_u32(top: u32, bot: u32) -> u32 {
+    let ta = (top >> 24) & 0xff;
+    let inv = 255 - ta;
+    let ch = |shift: u32| -> u32 {
+        let t = (top >> shift) & 0xff;
+        let b = (bot >> shift) & 0xff;
+        (t + (b * inv + 127) / 255).min(255)
+    };
+    let oa = ch(24);
+    (oa << 24) | (ch(16).min(oa) << 16) | (ch(8).min(oa) << 8) | ch(0).min(oa)
+}
+
+/// Reusable premultiplied 32bpp source buffer for `AlphaBlend` onto the render target.
+struct PremulBuf {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut c_void,
+    w: i32,
+    h: i32,
+}
+
+impl PremulBuf {
+    fn new() -> Self {
+        unsafe {
+            Self {
+                dc: CreateCompatibleDC(None),
+                bmp: HBITMAP::default(),
+                old: HGDIOBJ::default(),
+                bits: std::ptr::null_mut(),
+                w: 0,
+                h: 0,
+            }
+        }
+    }
+
+    fn ensure(&mut self, w: i32, h: i32) -> bool {
+        if self.w >= w && self.h >= h && !self.bmp.0.is_null() {
+            return true;
+        }
+        self.release();
+        let nw = w.max(self.w).max(64);
+        let nh = h.max(self.h).max(64);
+        unsafe {
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = nw;
+            bmi.bmiHeader.biHeight = -nh;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB.0 as u32;
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let Ok(hbmp) = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                return false;
+            };
+            self.old = SelectObject(self.dc, HGDIOBJ(hbmp.0));
+            self.bmp = hbmp;
+            self.bits = bits;
+            self.w = nw;
+            self.h = nh;
+        }
+        true
+    }
+
+    fn release(&mut self) {
+        unsafe {
+            if !self.dc.0.is_null() && !self.old.0.is_null() {
+                let _ = SelectObject(self.dc, self.old);
+                self.old = HGDIOBJ::default();
+            }
+            if !self.bmp.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.bmp.0));
+                self.bmp = HBITMAP::default();
+            }
+        }
+        self.bits = std::ptr::null_mut();
+        self.w = 0;
+        self.h = 0;
+    }
+
+    fn write_px(&mut self, x: i32, y: i32, v: u32) {
+        unsafe {
+            let p = (self.bits as *mut u32).add((y * self.w + x) as usize);
+            *p = v;
+        }
+    }
+
+    fn read_px(&self, x: i32, y: i32) -> u32 {
+        unsafe { *(self.bits as *const u32).add((y * self.w + x) as usize) }
+    }
+
+    fn blend_to(&self, mdc: HDC, x: i32, y: i32, w: i32, h: i32, const_alpha: u8) {
+        unsafe {
+            let _ = AlphaBlend(
+                mdc,
+                x,
+                y,
+                w,
+                h,
+                self.dc,
+                0,
+                0,
+                w,
+                h,
+                BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: const_alpha,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                },
+            );
+        }
+    }
+
+    fn clear_black(&self, w: i32, h: i32) {
+        unsafe {
+            let brush = solid_brush((0, 0, 0));
+            let r = RECT { left: 0, top: 0, right: w, bottom: h };
+            FillRect(self.dc, &r, brush);
+            let _ = DeleteObject(HGDIOBJ(brush.0));
+        }
+    }
+
+    /// Convert current white-on-black mask pixels (x..x+w, y..y+h) into premultiplied color.
+    /// Reads the DIB section bits directly (no `GetDIBits` on a selected bitmap).
+    fn mask_to_premul(&mut self, w: i32, h: i32, rgba: [f32; 4]) {
+        unsafe {
+            let base = self.bits as *mut u32;
+            for y in 0..h {
+                for x in 0..w {
+                    let off = (y * self.w + x) as usize;
+                    let cov = (*base.add(off) & 0xff) as f32 / 255.0;
+                    *base.add(off) = premul_u32(rgba, cov);
+                }
+            }
+        }
+    }
+
+    /// Zero `w*h` pixels of this buffer using premultiplied zero (`0x00000000`).
+    fn clear_px(&mut self, w: i32, h: i32) {
+        unsafe {
+            let base = self.bits as *mut u32;
+            for y in 0..h {
+                for x in 0..w {
+                    *base.add((y * self.w + x) as usize) = 0;
+                }
+            }
+        }
     }
 }
 
@@ -157,6 +340,12 @@ impl Renderer {
                 ulw_bits: std::ptr::null_mut(),
                 ulw_w: 0,
                 ulw_h: 0,
+                acrylic: false,
+                dark_theme: true,
+                solid_buf: PremulBuf::new(),
+                shape_buf: PremulBuf::new(),
+                mask_buf: PremulBuf::new(),
+                overlay_target: None,
                 bitmaps: HashMap::new(),
             })
         }
@@ -166,6 +355,7 @@ impl Renderer {
         if (self.dpi - dpi).abs() > 0.01 {
             self.dpi = dpi;
             self.target = None;
+            self.overlay_target = None;
             self.buf_w = 0;
             self.buf_h = 0;
             self.clear_bitmaps();
@@ -174,6 +364,175 @@ impl Renderer {
 
     pub fn set_theme(&mut self, colors: ResolvedColors) {
         self.colors = colors;
+    }
+
+
+    pub fn set_material_mode(&mut self, acrylic: bool, dark_theme: bool) {
+        self.acrylic = acrylic;
+        self.dark_theme = dark_theme;
+    }
+
+    /// Solid premultiplied rectangle fill via a 1:1 `AlphaBlend` over the render target.
+    /// Unlike GDI `FillRect` (which writes alpha=0), this preserves and accumulates alpha.
+    fn fill_premul_rect(&mut self, mdc: HDC, r: RECT, rgba: [f32; 4]) {
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w <= 0 || h <= 0 || rgba[3] <= 0.0 {
+            return;
+        }
+        if self.solid_buf.ensure(w, h) {
+            let v = premul_u32(rgba, 1.0);
+            unsafe {
+                let base = self.solid_buf.bits as *mut u32;
+                for y in 0..h {
+                    let row = base.add((y * self.solid_buf.w) as usize);
+                    for x in 0..w {
+                        *row.add(x as usize) = v;
+                    }
+                }
+            }
+            self.solid_buf.blend_to(mdc, r.left, r.top, w, h, 255);
+        }
+    }
+
+    /// Rounded-rect fill and/or border on translucent background using exact GDI masks
+    /// rasterized white-on-black, composited in premultiplied space (fill then border).
+    fn draw_round_rect_premul(
+        &mut self,
+        mdc: HDC,
+        x0: i32,
+        y0: i32,
+        w: i32,
+        h: i32,
+        d: i32,
+        pen_px: f32,
+        fill: Option<[f32; 4]>,
+        stroke: Option<[f32; 4]>,
+    ) {
+        if w <= 0 || h <= 0 || !self.shape_buf.ensure(w, h) || !self.mask_buf.ensure(w, h) {
+            return;
+        }
+        self.mask_buf.clear_black(w, h);
+        if let Some(fc) = fill {
+            unsafe {
+                let brush = solid_brush((255, 255, 255));
+                let old_br = SelectObject(self.mask_buf.dc, HGDIOBJ(brush.0));
+                let old_pen = SelectObject(self.mask_buf.dc, GetStockObject(NULL_PEN));
+                let _ = RoundRect(self.mask_buf.dc, 0, 0, w, h, d, d);
+                SelectObject(self.mask_buf.dc, old_pen);
+                SelectObject(self.mask_buf.dc, old_br);
+                let _ = DeleteObject(HGDIOBJ(brush.0));
+            }
+            self.shape_buf.mask_to_premul(w, h, fc);
+        } else {
+            self.shape_buf.clear_px(w, h);
+        }
+
+        if let Some(sc) = stroke {
+            self.mask_buf.clear_black(w, h);
+            unsafe {
+                let pen = pen_for(to_colorref((255, 255, 255)), pen_px);
+                let old_pen = SelectObject(self.mask_buf.dc, HGDIOBJ(pen.0));
+                let old_br = SelectObject(self.mask_buf.dc, GetStockObject(NULL_BRUSH));
+                let _ = RoundRect(self.mask_buf.dc, 0, 0, w, h, d, d);
+                SelectObject(self.mask_buf.dc, old_pen);
+                SelectObject(self.mask_buf.dc, old_br);
+                let _ = DeleteObject(HGDIOBJ(pen.0));
+            }
+            for y in 0..h {
+                for x in 0..w {
+                    let cov = (self.mask_buf.read_px(x, y) & 0xff) as f32 / 255.0;
+                    if cov > 0.0 {
+                        let cur = self.shape_buf.read_px(x, y);
+                        self.shape_buf.write_px(x, y, over_u32(premul_u32(sc, cov), cur));
+                    }
+                }
+            }
+        }
+        self.shape_buf.blend_to(mdc, x0, y0, w, h, 255);
+    }
+
+    fn bg_rgb_u8(&self) -> (u8, u8, u8) {
+        blend_rgb(self.colors.bg, self.colors.bg)
+    }
+
+    fn bg_tint_rgba(&self, bg_rgb: (u8, u8, u8)) -> [f32; 4] {
+        [
+            bg_rgb.0 as f32 / 255.0,
+            bg_rgb.1 as f32 / 255.0,
+            bg_rgb.2 as f32 / 255.0,
+            acrylic_bg_alpha(self.dark_theme),
+        ]
+    }
+
+    fn clear_overlay(&self, pw: i32, ph: i32) -> Option<IDWriteBitmapRenderTarget> {
+        let gt = self.overlay_target.as_ref()?.clone();
+        unsafe {
+            let gm = gt.GetMemoryDC();
+            let black = solid_brush((0, 0, 0));
+            let r = RECT { left: 0, top: 0, right: pw, bottom: ph };
+            FillRect(gm, &r, black);
+            let _ = DeleteObject(HGDIOBJ(black.0));
+        }
+        Some(gt)
+    }
+
+    /// Premultiplied overlay blend from `overlay_target` (zero-cleared before drawing glyphs)
+    /// onto `mdc` at window alpha scale `alpha` (0..1).
+    fn blend_overlay(&self, mdc: HDC, gt: &IDWriteBitmapRenderTarget, pw: i32, ph: i32, alpha: f32) {
+        if alpha <= 0.001 {
+            return;
+        }
+        unsafe {
+            let gm = gt.GetMemoryDC();
+            let _ = AlphaBlend(
+                mdc,
+                0,
+                0,
+                pw,
+                ph,
+                gm,
+                0,
+                0,
+                pw,
+                ph,
+                BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: (alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                },
+            );
+        }
+    }
+
+    /// Unified text entry: in opaque mode (or opaque foreground color) DirectWrite draws
+    /// straight onto `mdc` producing alpha=255 glyph interiors. Semi-transparent custom text
+    /// tokens go through a zero-cleared premultiplied overlay layer with exact token alpha.
+    fn draw_text_layered(
+        &mut self,
+        target: &IDWriteBitmapRenderTarget,
+        mdc: HDC,
+        pw: i32,
+        ph: i32,
+        font: FontId,
+        text: &str,
+        rgba: [f32; 4],
+        rect: D2D_RECT_F,
+        align: HAlign,
+        ellipsis: bool,
+    ) {
+        if !self.acrylic || rgba[3] >= 0.999 {
+            self.draw_text(target, font, text, colorref_over(rgba, self.bg_rgb_u8()), rect, align, ellipsis);
+            return;
+        }
+        if rgba[3] <= 0.001 {
+            return;
+        }
+        if let Some(gt) = self.clear_overlay(pw, ph) {
+            self.draw_text(&gt, font, text, colorref_over(rgba, (0, 0, 0)), rect, align, ellipsis);
+            self.blend_overlay(mdc, &gt, pw, ph, rgba[3]);
+        }
     }
 
     pub fn set_font(&mut self, font_name: &str) {
@@ -199,6 +558,7 @@ impl Renderer {
     /// Release the offscreen bitmap target while hidden to keep idle commit low.
     pub fn release_buffer(&mut self) {
         self.target = None;
+        self.overlay_target = None;
         self.buf_w = 0;
         self.buf_h = 0;
         unsafe { self.release_ulw() };
@@ -264,8 +624,10 @@ impl Renderer {
         bmi.bmiHeader.biCompression = BI_RGB.0 as u32;
         GetDIBits(mdc, HBITMAP(hobj.0), 0, ph as u32, Some(self.ulw_bits), &mut bmi, DIB_RGB_COLORS);
 
-        let pixels = std::slice::from_raw_parts_mut(self.ulw_bits as *mut u32, (pw * ph) as usize);
-        force_opaque_alpha(pixels);
+        if !self.acrylic {
+            let pixels = std::slice::from_raw_parts_mut(self.ulw_bits as *mut u32, (pw * ph) as usize);
+            force_opaque_alpha(pixels);
+        }
 
         let size = SIZE { cx: pw, cy: ph };
         let src_pt = POINT { x: 0, y: 0 };
@@ -464,27 +826,36 @@ impl Renderer {
         }
     }
 
-    fn draw_letter_str(&self, target: &IDWriteBitmapRenderTarget, mdc: HDC, s: &str, y: f32) {
+    fn draw_letter_str(&mut self, target: &IDWriteBitmapRenderTarget, mdc: HDC, s: &str, y: f32) {
         let scale = self.dpi / 96.0;
-        let border_col = colorref_for(self.colors.border, self.colors.bg);
-        let pen = pen_for(border_col, scale);
-        unsafe {
-            let null_brush = GetStockObject(NULL_BRUSH);
-            let old_pen = SelectObject(mdc, HGDIOBJ(pen.0));
-            let old_br = SelectObject(mdc, null_brush);
+        if self.acrylic {
+            let x0 = px(50.0, scale);
+            let y0 = px(y + 6.0, scale);
+            let w = px(74.0, scale) - x0;
+            let h = px(y + 30.0, scale) - y0;
             let d = (8.0 * scale).round() as i32;
-            let _ = RoundRect(
-                mdc,
-                px(50.0, scale),
-                px(y + 6.0, scale),
-                px(74.0, scale),
-                px(y + 30.0, scale),
-                d,
-                d,
-            );
-            SelectObject(mdc, old_pen);
-            SelectObject(mdc, old_br);
-            let _ = DeleteObject(HGDIOBJ(pen.0));
+            self.draw_round_rect_premul(mdc, x0, y0, w, h, d, scale, None, Some(self.colors.border));
+        } else {
+            let border_col = colorref_for(self.colors.border, self.colors.bg);
+            let pen = pen_for(border_col, scale);
+            unsafe {
+                let null_brush = GetStockObject(NULL_BRUSH);
+                let old_pen = SelectObject(mdc, HGDIOBJ(pen.0));
+                let old_br = SelectObject(mdc, null_brush);
+                let d = (8.0 * scale).round() as i32;
+                let _ = RoundRect(
+                    mdc,
+                    px(50.0, scale),
+                    px(y + 6.0, scale),
+                    px(74.0, scale),
+                    px(y + 30.0, scale),
+                    d,
+                    d,
+                );
+                SelectObject(mdc, old_pen);
+                SelectObject(mdc, old_br);
+                let _ = DeleteObject(HGDIOBJ(pen.0));
+            }
         }
         self.draw_text(
             target,
@@ -497,13 +868,71 @@ impl Renderer {
         );
     }
 
-    fn draw_letter_avatar(&self, target: &IDWriteBitmapRenderTarget, mdc: HDC, name: &str, y: f32) {
+    fn draw_letter_avatar(&mut self, target: &IDWriteBitmapRenderTarget, mdc: HDC, name: &str, y: f32) {
         let ch = name.trim().chars().next().unwrap_or('?').to_uppercase().to_string();
         self.draw_letter_str(target, mdc, &ch, y);
     }
 
-    fn draw_magnifier_and_gradient(&self, mdc: HDC) {
+    fn draw_magnifier_and_gradient(&mut self, mdc: HDC) {
         let scale = self.dpi / 96.0;
+        let l0 = px(16.0, scale);
+        let t0 = px(52.0, scale);
+        let x_mid = l0 + ((px(WIN_W - 16.0, scale) - l0) as f32 * 0.72).round() as i32;
+        let r2 = px(WIN_W - 16.0, scale);
+        let b2 = px(53.0, scale);
+
+        if self.acrylic {
+            // Magnifier icon: white-on-black GDI mask -> premultiplied `muted` -> AlphaBlend.
+            let mw = px(40.0, scale).max(48);
+            let mh = px(44.0, scale).max(48);
+            if self.mask_buf.ensure(mw, mh) && self.shape_buf.ensure(mw, mh) {
+                self.mask_buf.clear_black(mw, mh);
+                unsafe {
+                    let pen = pen_for(to_colorref((255, 255, 255)), 1.6 * scale);
+                    let old_pen = SelectObject(self.mask_buf.dc, HGDIOBJ(pen.0));
+                    let old_br = SelectObject(self.mask_buf.dc, GetStockObject(NULL_BRUSH));
+                    let l = px(23.0 - 4.4, scale);
+                    let t = px(27.0 - 4.4, scale);
+                    let r = px(23.0 + 4.4, scale);
+                    let b = px(27.0 + 4.4, scale);
+                    let _ = Ellipse(self.mask_buf.dc, l, t, r, b);
+                    let _ = MoveToEx(self.mask_buf.dc, px(26.4, scale), px(30.4, scale), None);
+                    let _ = LineTo(self.mask_buf.dc, px(30.0, scale), px(34.0, scale));
+                    SelectObject(self.mask_buf.dc, old_pen);
+                    SelectObject(self.mask_buf.dc, old_br);
+                    let _ = DeleteObject(HGDIOBJ(pen.0));
+                }
+                self.shape_buf.clear_px(mw, mh);
+                for y in 0..mh {
+                    for x in 0..mw {
+                        let cov = (self.mask_buf.read_px(x, y) & 0xff) as f32 / 255.0;
+                        if cov > 0.0 {
+                            self.shape_buf.write_px(x, y, premul_u32(self.colors.muted, cov));
+                        }
+                    }
+                }
+                self.shape_buf.blend_to(mdc, 0, 0, mw, mh, 255);
+            }
+
+            // Premultiplied two-segment gradient bar (exact alpha fade instead of GDI GradientFill).
+            let gh = (b2 - t0).max(1);
+            if r2 > l0 && self.shape_buf.ensure(r2 - l0, gh) {
+                for x in l0..r2 {
+                    let col = if x < x_mid && x_mid > l0 {
+                        lerp_color(self.colors.accent_dim, self.colors.accent_zero, (x - l0) as f32 / (x_mid - l0) as f32)
+                    } else {
+                        self.colors.accent_zero
+                    };
+                    let v = premul_u32(col, 1.0);
+                    for y in 0..gh {
+                        self.shape_buf.write_px(x - l0, y, v);
+                    }
+                }
+                self.shape_buf.blend_to(mdc, l0, t0, r2 - l0, gh, 255);
+            }
+            return;
+        }
+
         let muted = colorref_for(self.colors.muted, self.colors.bg);
         let pen = pen_for(muted, 1.6 * scale);
         unsafe {
@@ -522,11 +951,6 @@ impl Renderer {
             let _ = DeleteObject(HGDIOBJ(pen.0));
 
             // Two-segment horizontal gradient (0 -> 0.72 -> 1.0) matching the D2D stops.
-            let l0 = px(16.0, scale);
-            let t0 = px(52.0, scale);
-            let x_mid = l0 + ((px(WIN_W - 16.0, scale) - l0) as f32 * 0.72).round() as i32;
-            let r2 = px(WIN_W - 16.0, scale);
-            let b2 = px(53.0, scale);
             let c_start = blend_rgb(self.colors.accent_dim, self.colors.bg);
             let c_end = blend_rgb(self.colors.accent_zero, self.colors.bg);
             let tv = |x: i32, y: i32, rgb: (u8, u8, u8)| TRIVERTEX {
@@ -580,17 +1004,26 @@ impl Renderer {
             let scale = self.dpi / 96.0;
             if self.target.is_none() || self.buf_w != pw || self.buf_h != ph {
                 self.target = Some(self.text.create_target(pw as u32, ph as u32, scale)?);
+                self.overlay_target = None;
                 self.buf_w = pw;
                 self.buf_h = ph;
+            }
+            if self.acrylic && self.overlay_target.is_none() {
+                self.overlay_target = Some(self.text.create_target(pw as u32, ph as u32, scale)?);
             }
             let target = self.target.as_ref().unwrap().clone();
             let mdc = target.GetMemoryDC();
 
             let bg_rgb = blend_rgb(self.colors.bg, self.colors.bg);
-            let bg_brush = solid_brush(bg_rgb);
             let full = RECT { left: 0, top: 0, right: pw, bottom: ph };
-            FillRect(mdc, &full, bg_brush);
-            let _ = DeleteObject(HGDIOBJ(bg_brush.0));
+            if self.acrylic {
+                let tint = self.bg_tint_rgba(bg_rgb);
+                self.fill_premul_rect(mdc, full, tint);
+            } else {
+                let bg_brush = solid_brush(bg_rgb);
+                FillRect(mdc, &full, bg_brush);
+                let _ = DeleteObject(HGDIOBJ(bg_brush.0));
+            }
             let _ = SetBkMode(mdc, TRANSPARENT);
             let _ = SetStretchBltMode(mdc, HALFTONE);
 
@@ -616,48 +1049,63 @@ impl Renderer {
                 let left = (origin_x + widths[a]).clamp(INPUT_X - 3.0, INPUT_RIGHT + 3.0);
                 let right = (origin_x + widths[b]).clamp(INPUT_X - 3.0, INPUT_RIGHT + 3.0);
                 if right > left {
-                    let sel_brush = solid_brush(blend_over_u8(self.colors.accent_row, bg_rgb));
                     let sr = RECT {
                         left: px(left, scale),
                         top: px(16.0, scale),
                         right: px(right, scale),
                         bottom: px(40.0, scale),
                     };
-                    FillRect(mdc, &sr, sel_brush);
-                    let _ = DeleteObject(HGDIOBJ(sel_brush.0));
+                    if self.acrylic {
+                        self.fill_premul_rect(mdc, sr, self.colors.accent_row);
+                    } else {
+                        let sel_brush = solid_brush(blend_over_u8(self.colors.accent_row, bg_rgb));
+                        FillRect(mdc, &sr, sel_brush);
+                        let _ = DeleteObject(HGDIOBJ(sel_brush.0));
+                    }
                 }
             }
 
             if rendered_len == 0 {
-                self.draw_text(
+                self.draw_text_layered(
                     &target,
+                    mdc,
+                    pw,
+                    ph,
                     FontId::Input,
                     "搜索应用…",
-                    colorref_over(self.colors.muted, bg_rgb),
+                    self.colors.muted,
                     D2D_RECT_F { left: INPUT_X, top: 12.0, right: INPUT_RIGHT, bottom: 44.0 },
                     HAlign::Left,
                     false,
                 );
             } else {
-                let txt_color = colorref_over(self.colors.accent, bg_rgb);
                 let full_w = widths[rendered_len];
-                self.draw_text(
+                self.draw_text_layered(
                     &target,
+                    mdc,
+                    pw,
+                    ph,
                     FontId::Input,
                     &rendered_text,
-                    txt_color,
+                    self.colors.accent,
                     D2D_RECT_F { left: origin_x, top: 12.0, right: origin_x + full_w + 8.0, bottom: 44.0 },
                     HAlign::Left,
                     false,
                 );
                 // Cover horizontal overflow outside the input viewport; the magnifier is
                 // drawn afterwards so erasing its region and redrawing is safe.
-                let cover = solid_brush(bg_rgb);
                 let left_strip = RECT { left: 0, top: px(10.0, scale), right: px(INPUT_X - 3.0, scale), bottom: px(45.0, scale) };
-                FillRect(mdc, &left_strip, cover);
                 let right_strip = RECT { left: px(INPUT_RIGHT + 3.0, scale), top: px(10.0, scale), right: pw, bottom: px(45.0, scale) };
-                FillRect(mdc, &right_strip, cover);
-                let _ = DeleteObject(HGDIOBJ(cover.0));
+                if self.acrylic {
+                    let tint = self.bg_tint_rgba(bg_rgb);
+                    self.fill_premul_rect(mdc, left_strip, tint);
+                    self.fill_premul_rect(mdc, right_strip, tint);
+                } else {
+                    let cover = solid_brush(bg_rgb);
+                    FillRect(mdc, &left_strip, cover);
+                    FillRect(mdc, &right_strip, cover);
+                    let _ = DeleteObject(HGDIOBJ(cover.0));
+                }
 
                 if let Some((start, len)) = range {
                     let s = start.min(rendered_len);
@@ -665,12 +1113,16 @@ impl Renderer {
                     let ul = (origin_x + widths[s]).clamp(INPUT_X - 3.0, INPUT_RIGHT + 3.0);
                     let ur = (origin_x + widths[e]).clamp(INPUT_X - 3.0, INPUT_RIGHT + 3.0);
                     if ur > ul {
-                        let ub = solid_brush(blend_over_u8(self.colors.accent, bg_rgb));
                         let h = (scale).round().max(1.0) as i32;
                         let top = px(38.5, scale);
                         let urct = RECT { left: px(ul, scale), top, right: px(ur, scale), bottom: top + h };
-                        FillRect(mdc, &urct, ub);
-                        let _ = DeleteObject(HGDIOBJ(ub.0));
+                        if self.acrylic {
+                            self.fill_premul_rect(mdc, urct, self.colors.accent);
+                        } else {
+                            let ub = solid_brush(blend_over_u8(self.colors.accent, bg_rgb));
+                            FillRect(mdc, &urct, ub);
+                            let _ = DeleteObject(HGDIOBJ(ub.0));
+                        }
                     }
                 }
             }
@@ -679,7 +1131,6 @@ impl Renderer {
 
             let cx_dip = origin_x + caret_rel_x;
             if cx_dip >= INPUT_X - 2.0 && cx_dip <= INPUT_RIGHT + 2.0 {
-                let cb = solid_brush(blend_over_u8(self.colors.accent, bg_rgb));
                 let cw = (1.5 * scale).round().max(1.0) as i32;
                 let crct = RECT {
                     left: px(cx_dip, scale),
@@ -687,8 +1138,13 @@ impl Renderer {
                     right: px(cx_dip, scale) + cw,
                     bottom: px(39.0, scale),
                 };
-                FillRect(mdc, &crct, cb);
-                let _ = DeleteObject(HGDIOBJ(cb.0));
+                if self.acrylic {
+                    self.fill_premul_rect(mdc, crct, self.colors.accent);
+                } else {
+                    let cb = solid_brush(blend_over_u8(self.colors.accent, bg_rgb));
+                    FillRect(mdc, &crct, cb);
+                    let _ = DeleteObject(HGDIOBJ(cb.0));
+                }
             }
 
             let rows_for_footer = if show_list { rows.len().max(1) } else { 0 };
@@ -696,11 +1152,14 @@ impl Renderer {
                 for (i, r) in rows.iter().enumerate() {
                     let y = LIST_TOP + i as f32 * ROW_H;
                     if r.is_note {
-                        self.draw_text(
+                        self.draw_text_layered(
                             &target,
+                            mdc,
+                            pw,
+                            ph,
                             FontId::Sub,
                             &r.name,
-                            colorref_over(self.colors.muted, bg_rgb),
+                            self.colors.muted,
                             D2D_RECT_F { left: 27.0, top: y + 10.0, right: 613.0, bottom: y + 26.0 },
                             HAlign::Left,
                             true,
@@ -723,31 +1182,42 @@ impl Renderer {
                         row_color[3] *= sel_t;
                         let mut dim_color = self.colors.accent_dim;
                         dim_color[3] *= sel_t;
-                        let fill = solid_brush(blend_over_u8(row_color, bg_rgb));
-                        let pen = pen_for(colorref_over(dim_color, bg_rgb), scale);
-                        let old_pen = SelectObject(mdc, HGDIOBJ(pen.0));
-                        let old_br = SelectObject(mdc, HGDIOBJ(fill.0));
-                        let _ = RoundRect(mdc, cl, ct, cr2, cb, d, d);
-                        SelectObject(mdc, old_pen);
-                        SelectObject(mdc, old_br);
-                        let _ = DeleteObject(HGDIOBJ(pen.0));
-                        let _ = DeleteObject(HGDIOBJ(fill.0));
+                        if self.acrylic {
+                            self.draw_round_rect_premul(mdc, cl, ct, cr2 - cl, cb - ct, d, scale, Some(row_color), Some(dim_color));
+                        } else {
+                            let fill = solid_brush(blend_over_u8(row_color, bg_rgb));
+                            let pen = pen_for(colorref_over(dim_color, bg_rgb), scale);
+                            let old_pen = SelectObject(mdc, HGDIOBJ(pen.0));
+                            let old_br = SelectObject(mdc, HGDIOBJ(fill.0));
+                            let _ = RoundRect(mdc, cl, ct, cr2, cb, d, d);
+                            SelectObject(mdc, old_pen);
+                            SelectObject(mdc, old_br);
+                            let _ = DeleteObject(HGDIOBJ(pen.0));
+                            let _ = DeleteObject(HGDIOBJ(fill.0));
+                        }
                     } else if r.hover {
-                        let fill = solid_brush(blend_over_u8(self.colors.hover, bg_rgb));
-                        let old_br = SelectObject(mdc, HGDIOBJ(fill.0));
-                        let old_pen = SelectObject(mdc, GetStockObject(NULL_PEN));
-                        let _ = RoundRect(mdc, cl, ct, cr2, cb, d, d);
-                        SelectObject(mdc, old_pen);
-                        SelectObject(mdc, old_br);
-                        let _ = DeleteObject(HGDIOBJ(fill.0));
+                        if self.acrylic {
+                            self.draw_round_rect_premul(mdc, cl, ct, cr2 - cl, cb - ct, d, scale, Some(self.colors.hover), None);
+                        } else {
+                            let fill = solid_brush(blend_over_u8(self.colors.hover, bg_rgb));
+                            let old_br = SelectObject(mdc, HGDIOBJ(fill.0));
+                            let old_pen = SelectObject(mdc, GetStockObject(NULL_PEN));
+                            let _ = RoundRect(mdc, cl, ct, cr2, cb, d, d);
+                            SelectObject(mdc, old_pen);
+                            SelectObject(mdc, old_br);
+                            let _ = DeleteObject(HGDIOBJ(fill.0));
+                        }
                     }
 
                     let idx_color = lerp_color(self.colors.muted, self.colors.accent, sel_t);
-                    self.draw_text(
+                    self.draw_text_layered(
                         &target,
+                        mdc,
+                        pw,
+                        ph,
                         FontId::Idx,
                         &(r.idx + 1).to_string(),
-                        colorref_over(idx_color, bg_rgb),
+                        idx_color,
                         D2D_RECT_F { left: 27.0, top: y + 10.0, right: 42.0, bottom: y + 26.0 },
                         HAlign::Center,
                         false,
@@ -758,11 +1228,14 @@ impl Renderer {
                             if let Some(bm) = self.bitmap_for_emoji(e) {
                                 self.draw_bitmap_alpha(mdc, bm, y, 255);
                             } else {
-                                self.draw_text(
+                                self.draw_text_layered(
                                     &target,
+                                    mdc,
+                                    pw,
+                                    ph,
                                     FontId::Emoji,
                                     e,
-                                    colorref_over(self.colors.text, bg_rgb),
+                                    self.colors.text,
                                     D2D_RECT_F { left: 50.0, top: y + 6.0, right: 74.0, bottom: y + 30.0 },
                                     HAlign::Center,
                                     false,
@@ -785,30 +1258,56 @@ impl Renderer {
                     // Single-line name centers vertically on the row (matching idx/icon); two-line stays top-half.
                     let (name_top, name_bot) = if has_sub { (y + 1.25, y + 18.75) } else { (y + 9.25, y + 26.75) };
                     if sel_t >= 0.999 {
-                        let row_bg = blend_over_u8(self.colors.accent_row, bg_rgb);
-                        let glow = to_colorref(blend_over_u8(self.colors.glow_color, row_bg));
-                        for (gx, gy) in [(-1.25f32, 0.0f32), (1.25, 0.0), (0.0, -1.25), (0.0, 1.25)] {
-                            self.draw_text(
-                                &target,
-                                FontId::Name,
-                                &r.name,
-                                glow,
-                                D2D_RECT_F {
-                                    left: 82.0 + gx,
-                                    top: name_top + gy,
-                                    right: 613.0 + gx,
-                                    bottom: name_bot + gy,
-                                },
-                                HAlign::Left,
-                                true,
-                            );
+                        if self.acrylic && self.colors.glow_color[3] > 0.001 {
+                            if let Some(gt) = self.clear_overlay(pw, ph) {
+                                let glow = to_colorref(blend_rgb(self.colors.glow_color, [0.0, 0.0, 0.0, 1.0]));
+                                for (gx, gy) in [(-1.25f32, 0.0f32), (1.25, 0.0), (0.0, -1.25), (0.0, 1.25)] {
+                                    self.draw_text(
+                                        &gt,
+                                        FontId::Name,
+                                        &r.name,
+                                        glow,
+                                        D2D_RECT_F {
+                                            left: 82.0 + gx,
+                                            top: name_top + gy,
+                                            right: 613.0 + gx,
+                                            bottom: name_bot + gy,
+                                        },
+                                        HAlign::Left,
+                                        true,
+                                    );
+                                }
+                                self.blend_overlay(mdc, &gt, pw, ph, self.colors.glow_color[3]);
+                            }
+                        } else {
+                            let row_bg = blend_over_u8(self.colors.accent_row, bg_rgb);
+                            let glow = to_colorref(blend_over_u8(self.colors.glow_color, row_bg));
+                            for (gx, gy) in [(-1.25f32, 0.0f32), (1.25, 0.0), (0.0, -1.25), (0.0, 1.25)] {
+                                self.draw_text(
+                                    &target,
+                                    FontId::Name,
+                                    &r.name,
+                                    glow,
+                                    D2D_RECT_F {
+                                        left: 82.0 + gx,
+                                        top: name_top + gy,
+                                        right: 613.0 + gx,
+                                        bottom: name_bot + gy,
+                                    },
+                                    HAlign::Left,
+                                    true,
+                                );
+                            }
                         }
                     }
-                    self.draw_text(
+                    self.draw_text_layered(
                         &target,
+                        mdc,
+                        pw,
+                        ph,
                         FontId::Name,
                         &r.name,
-                        colorref_over(name_col, bg_rgb),
+                        name_col,
                         D2D_RECT_F { left: 82.0, top: name_top, right: 613.0, bottom: name_bot },
                         HAlign::Left,
                         true,
@@ -819,11 +1318,14 @@ impl Renderer {
                         } else {
                             lerp_color(self.colors.muted, self.colors.sub_on_accent, sel_t)
                         };
-                        self.draw_text(
+                        self.draw_text_layered(
                             &target,
+                            mdc,
+                            pw,
+                            ph,
                             FontId::Sub,
                             sub,
-                            colorref_over(sub_col, bg_rgb),
+                            sub_col,
                             D2D_RECT_F { left: 82.0, top: y + 18.75, right: 613.0, bottom: y + 34.75 },
                             HAlign::Left,
                             true,
@@ -861,6 +1363,83 @@ mod tests {
         let mut px = [0x00112233u32, 0xFF445566u32, 0x80505060u32];
         force_opaque_alpha(&mut px);
         assert_eq!(px, [0xFF112233u32, 0xFF445566u32, 0xFF505060u32]);
+    }
+
+    #[test]
+    fn premul_math_invariants() {
+        for &a in &[0.0f32, 0.14, 0.5, 0.8, 1.0] {
+            for &cov in &[0.0f32, 0.33, 0.77, 1.0] {
+                let v = premul_u32([1.0, 0.5, 0.25, a], cov);
+                let alpha = (v >> 24) & 0xff;
+                assert_eq!(alpha, (a * cov * 255.0).round() as u32);
+                for sh in [0, 8, 16] {
+                    assert!(((v >> sh) & 0xff) <= alpha, "channel exceeds alpha: {v:08x}");
+                }
+            }
+        }
+        // Fully opaque source over anything yields source.
+        let s = premul_u32([0.2, 0.4, 0.6, 1.0], 1.0);
+        assert_eq!(over_u32(s, 0x00112233), s);
+        // Fully transparent source over dest yields dest.
+        assert_eq!(over_u32(0x00000000, 0x80102030), 0x80102030);
+        // 50% white over 50% white -> alpha = 255*0.75, premul channel = alpha.
+        let half_white = premul_u32([1.0, 1.0, 1.0, 0.5], 1.0);
+        let out = over_u32(half_white, half_white);
+        let oa = (out >> 24) & 0xff;
+        assert!((oa as i32 - 191).abs() <= 1);
+        assert_eq!((out >> 16) & 0xff, oa);
+    }
+
+    #[test]
+    fn premul_text_and_tint_on_bitmap_target() {
+        // Real DirectWrite target: tint fill preserves alpha, opaque glyph interiors hit alpha=255.
+        let tm = xon_core::theme::ThemeModule::new(xon_core::theme::ThemeMode::Dark);
+        let colors = xon_core::theme::resolved_colors(&tm.appearance());
+        let mut r = Renderer::new(HWND::default(), 96.0, "Microsoft YaHei", colors).expect("renderer");
+        r.set_material_mode(true, true);
+        let target = r.text.create_target(200, 60, 1.0).expect("target");
+        let mdc = unsafe { target.GetMemoryDC() };
+        r.fill_premul_rect(mdc, RECT { left: 0, top: 0, right: 200, bottom: 60 }, r.bg_tint_rgba((20, 30, 40)));
+        let px = unsafe { read_target_bgra(&target, 200, 60) };
+        let corner = px[0];
+        let expected_a = (ACRYLIC_BG_ALPHA_DARK * 255.0).round() as u32;
+        assert_eq!(corner >> 24, expected_a, "tint alpha preserved (got {corner:08x})");
+
+        r.draw_text_layered(
+            &target,
+            mdc,
+            200,
+            60,
+            FontId::Input,
+            "国Ag8",
+            [1.0, 1.0, 1.0, 1.0],
+            D2D_RECT_F { left: 4.0, top: 4.0, right: 196.0, bottom: 54.0 },
+            HAlign::Left,
+            false,
+        );
+        let px = unsafe { read_target_bgra(&target, 200, 60) };
+        let max_a = px.iter().map(|p| p >> 24).max().unwrap_or(0);
+        assert_eq!(max_a, 255, "glyph interiors must be 100% opaque on acrylic");
+        // Pixels far from any glyph (top-left corner area outside text bounds) keep tint alpha.
+        let far = px[5 * 200 + 195];
+        assert_eq!(far >> 24, expected_a);
+    }
+
+    unsafe fn read_target_bgra(target: &IDWriteBitmapRenderTarget, w: i32, h: i32) -> Vec<u32> {
+        unsafe {
+            let mdc = target.GetMemoryDC();
+            let hbmp = HBITMAP(GetCurrentObject(mdc, OBJ_BITMAP).0);
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB.0 as u32;
+            let mut buf = vec![0u32; (w * h) as usize];
+            GetDIBits(mdc, hbmp, 0, h as u32, Some(buf.as_mut_ptr() as *mut c_void), &mut bmi, DIB_RGB_COLORS);
+            buf
+        }
     }
 }
 

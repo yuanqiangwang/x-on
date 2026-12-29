@@ -2,6 +2,7 @@
 
 mod edit;
 mod emoji_assets;
+mod material;
 mod menu;
 mod render;
 mod text;
@@ -76,6 +77,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use edit::EditBuffer;
+use xon_core::config::MaterialPref;
 use xon_core::layout::{self, logical_height, CHROME_H, INPUT_RIGHT, INPUT_X};
 use xon_core::slash::CommandAction;
 use xon_core::view::{derive_view, ViewAction as RowAction, ViewParams, ViewState};
@@ -94,6 +96,7 @@ const WM_CFG_CHANGED: u32 = WM_APP + 4;
 const WM_RESYNC_INDEX: u32 = WM_APP + 5;
 const WM_ICONS_READY: u32 = WM_APP + 6;
 const WM_TEST_IME_PROFILE: u32 = WM_APP + 77;
+const WM_TEST_MATERIAL_FALLBACK: u32 = WM_APP + 78;
 
 const REMOVE_PORTABLE_BASE: usize = 2000;
 const MAX_ICON_TRIES: u32 = 3;
@@ -271,6 +274,10 @@ struct App {
     visible: bool,
     last_hwnd: isize,
     window_alpha: u8,
+    preview_material: Option<MaterialPref>,
+    applied_material: MaterialPref,
+    applied_fallback_reason: Option<&'static str>,
+    test_fallback_code: u32,
     show_anim: Option<ShowAnim>,
     sel_anim: Option<SelAnim>,
     last_cursor: Option<(i32, i32)>,
@@ -330,6 +337,10 @@ impl App {
             visible: false,
             last_hwnd: 0,
             window_alpha: 255,
+            preview_material: None,
+            applied_material: MaterialPref::Opaque,
+            applied_fallback_reason: None,
+            test_fallback_code: 0,
             show_anim: None,
             sel_anim: None,
             last_cursor: None,
@@ -415,7 +426,10 @@ impl App {
     }
 
     fn build_view(&self, raw: &str) -> ViewState {
-        let is_current = |a: &CommandAction| self.theme_module.is_option_current(a);
+        let is_current = |a: &CommandAction| match a {
+            CommandAction::Material(m) => *m == MaterialPref::parse(&self.cfg.material),
+            _ => self.theme_module.is_option_current(a),
+        };
         let has_icon = |p: &str| self.icon_pixels.contains_key(p);
         derive_view(&ViewParams {
             query: raw,
@@ -513,7 +527,9 @@ impl App {
         self.hover_row = None;
         self.mouse_down_row = None;
         self.theme_module.preview(None);
+        self.preview_material = None;
         self.apply_appearance(&self.theme_module.appearance());
+        let _ = self.apply_material_state(hwnd, false);
         let new_h = logical_height(false, 0);
         self.logical_h = new_h;
         self.resize_window(hwnd);
@@ -535,17 +551,78 @@ impl App {
             self.resize_window(hwnd);
         }
         self.view = state;
-        self.sync_preview();
+        self.sync_preview(hwnd);
         self.request_missing_icons();
         self.draw(hwnd);
         self.trace_view_state();
     }
 
-    fn sync_preview(&mut self) {
+    fn sync_preview(&mut self, hwnd: HWND) {
         let choice = self.view.preview_target.as_ref().and_then(|a| a.theme_choice());
         if let Some(app) = self.theme_module.preview(choice) {
             self.apply_appearance(&app);
         }
+        let mp = self.view.preview_target.as_ref().and_then(|a| a.material_pref());
+        self.preview_material = mp;
+        let _ = self.apply_material_state(hwnd, false);
+    }
+
+    /// Compute committed-or-preview material preference + environment fallback, apply the
+    /// DWM backdrop (or revert to opaque backdrop-off) and keep renderer mode in sync.
+    /// Never writes settings.json on fallback; committed config value stays intact.
+    /// Returns `true` when effective material state changed.
+    fn apply_material_state(&mut self, hwnd: HWND, force: bool) -> bool {
+        let dark_theme = self.theme_module.appearance().theme == xon_core::theme::ThemeMode::Dark;
+        if let Some(r) = self.renderer.as_mut() {
+            r.set_material_mode(self.applied_material == MaterialPref::Acrylic, dark_theme);
+        }
+
+        let pref = self.preview_material.unwrap_or_else(|| MaterialPref::parse(&self.cfg.material));
+        let mut reason = match pref {
+            MaterialPref::Opaque => None,
+            MaterialPref::Acrylic if self.test_fallback_code != 0 => material::fallback_for_test_code(self.test_fallback_code),
+            MaterialPref::Acrylic => material::detect_fallback_reason(true),
+        };
+        let mut effective = material::effective_material(pref, reason);
+
+        if effective == MaterialPref::Acrylic {
+            if let Err(e) = material::apply_backdrop(hwnd, true, self.test_fallback_code == 6) {
+                self.trace("material_backdrop_err", &format!("api={e:?}"));
+                reason = Some(material::REASON_API_FAILED);
+                effective = MaterialPref::Opaque;
+            }
+        }
+        if effective == MaterialPref::Opaque {
+            if let Err(e) = material::apply_backdrop(hwnd, false, false) {
+                self.trace("material_backdrop_off_err", &format!("api={e:?}"));
+            }
+        }
+
+        // Re-assert acrylic flag on renderer after any fallback decision.
+        if let Some(r) = self.renderer.as_mut() {
+            r.set_material_mode(effective == MaterialPref::Acrylic, dark_theme);
+        }
+
+        let unchanged = effective == self.applied_material && reason == self.applied_fallback_reason;
+        if unchanged && !force {
+            return false;
+        }
+        self.applied_material = effective;
+        self.applied_fallback_reason = reason;
+        let committed = MaterialPref::parse(&self.cfg.material).as_str();
+        let pref_str = pref.as_str();
+        if let Some(r) = reason {
+            self.trace(
+                "material_fallback",
+                &format!("reason={r} pref={pref_str} effective=opaque committed={committed} config_preserved=1"),
+            );
+        } else {
+            self.trace(
+                "material_apply",
+                &format!("pref={pref_str} effective={} committed={committed} preview={}", effective.as_str(), self.preview_material.is_some() as u8),
+            );
+        }
+        true
     }
 
     fn set_active(&mut self, i: i32, hwnd: HWND) {
@@ -565,7 +642,7 @@ impl App {
             let _ = KillTimer(Some(hwnd), TIMER_SEL);
             SetTimer(Some(hwnd), TIMER_SEL, 16, None);
         }
-        self.sync_preview();
+        self.sync_preview(hwnd);
         self.draw(hwnd);
         self.trace_view_state();
     }
@@ -797,6 +874,18 @@ impl App {
             CommandAction::DefaultColors => {
                 self.commit_theme(xon_core::theme::ThemeChoice::Default, hwnd);
             }
+            CommandAction::Material(m) => match self.store.set_material(m.as_str()) {
+                Ok(c) => {
+                    self.cfg.material = c.material;
+                    self.preview_material = None;
+                    let _ = self.apply_material_state(hwnd, false);
+                    self.recompute(hwnd);
+                }
+                Err(e) => {
+                    self.trace("material_commit_err", &e.replace('"', "'"));
+                    self.recompute(hwnd);
+                }
+            },
             CommandAction::OpenConfig => self.open_config(),
         }
     }
@@ -840,7 +929,10 @@ impl App {
                 None => 255,
             }
         };
+        let dark_theme = self.theme_module.appearance().theme == xon_core::theme::ThemeMode::Dark;
+        let mat_acrylic = self.applied_material == MaterialPref::Acrylic;
         if let Some(r) = self.renderer.as_mut() {
+            r.set_material_mode(mat_acrylic, dark_theme);
             if let Err(e) = r.render(
                 hwnd,
                 &self.edit,
@@ -1098,8 +1190,10 @@ impl App {
         let new_rows = if cfg.result_rows > 0 { cfg.result_rows } else { self.cfg.result_rows };
         let rows_changed = new_rows != self.cfg.result_rows;
 
+        let mat_changed = self.cfg.material != cfg.material;
         self.cfg = cfg;
-        self.trace("cfg_reload", &format!("rows={} theme={}", self.cfg.result_rows, self.cfg.theme));
+        let _ = self.apply_material_state(hwnd, false);
+        self.trace("cfg_reload", &format!("rows={} theme={} mat={} mat_changed={}", self.cfg.result_rows, self.cfg.theme, self.cfg.material, mat_changed as u8));
         if rebuild {
             self.request_index_rebuild(hwnd);
         }
@@ -1553,6 +1647,18 @@ unsafe extern "system" fn wnd_proc(
             state.trace("test_ime_profile", &format!("chinese={} ok={} {}", wparam.0 != 0, ok, info));
             LRESULT(if ok { 1 } else { 0 })
         }
+        m if m == WM_TEST_MATERIAL_FALLBACK && std::env::var_os("XON_TEST_HOOKS").is_some() => {
+            state.test_fallback_code = wparam.0 as u32;
+            let changed = state.apply_material_state(hwnd, true);
+            state.trace(
+                "test_material_fallback",
+                &format!("code={} effective={} reason={} committed={}", state.test_fallback_code, state.applied_material.as_str(), state.applied_fallback_reason.unwrap_or("-"), state.cfg.material),
+            );
+            if changed && state.visible {
+                state.draw(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_HOTKEY if wparam.0 as i32 == HOTKEY_ID => {
             state.trace("hotkey", "");
             if IsWindowVisible(hwnd).as_bool() {
@@ -1592,11 +1698,16 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_SETTINGCHANGE => {
             let next = read_system_theme();
+            let mut dirty = false;
             if let Some(app) = state.theme_module.set_system_theme(next) {
                 state.apply_appearance(&app);
-                if IsWindowVisible(hwnd).as_bool() {
-                    state.draw(hwnd);
-                }
+                dirty = true;
+            }
+            if state.apply_material_state(hwnd, false) {
+                dirty = true;
+            }
+            if dirty && IsWindowVisible(hwnd).as_bool() {
+                state.draw(hwnd);
             }
             LRESULT(0)
         }
@@ -2239,6 +2350,7 @@ fn main() {
         );
         let initial_appearance = app.theme_module.appearance();
         app.apply_appearance(&initial_appearance);
+        app.apply_material_state(hwnd, true);
 
         // Tray icon (tooltip carries current accelerator, restart-to-change matches config).
         app.tray = Some(Tray::new(hwnd, &format!("xon — {}", app.cfg.accelerator)));

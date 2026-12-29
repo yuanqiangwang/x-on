@@ -469,7 +469,7 @@ mod tests {
             is_option_current: &current_dark,
             has_icon: &no_icon,
         });
-        assert_eq!(state.row_count, 9);
+        assert_eq!(state.row_count, 11);
         assert_eq!(state.active_cmd.as_deref(), Some("theme"));
         assert_eq!(state.selected, 3);
         assert_eq!(state.preview_target, Some(CommandAction::Palette("ocean".into())));
@@ -479,7 +479,7 @@ mod tests {
         assert!(state.rows[3].selected);
         assert_eq!(state.rows[3].action.as_option_action(), Some(&CommandAction::Palette("ocean".into())));
         assert!(state.footer.active_cmd && state.footer.in_slash && state.footer.has_valid_selection);
-        assert_eq!(state.target_height, 444.0);
+        assert_eq!(state.target_height, 520.0);
 
         let state = derive_view(&ViewParams {
             query: "/theme",
@@ -501,6 +501,37 @@ mod tests {
         assert!(!state.rows[0].selected && state.rows[5].selected);
         assert_eq!(state.preview_target, Some(CommandAction::Palette("violet".into())));
         assert!(!state.rows[5].is_note);
+    }
+
+    #[test]
+    fn material_option_is_preview_target_without_theme_preview() {
+        let m = matcher_with(vec![]);
+        let commands = build_commands();
+        let committed_acrylic = |a: &CommandAction| {
+            a.material_pref() == Some(crate::config::MaterialPref::Acrylic)
+        };
+        let state = derive_view(&ViewParams {
+            query: "/theme",
+            selected: 10,
+            browsing: false,
+            active_cmd: Some("theme"),
+            hover_row: None,
+            max_rows: 12,
+            commands: &commands,
+            matcher: &m,
+            is_option_current: &committed_acrylic,
+            has_icon: &no_icon,
+        });
+        assert_eq!(state.row_count, 11);
+        assert_eq!(
+            state.preview_target,
+            Some(CommandAction::Material(crate::config::MaterialPref::Acrylic))
+        );
+        assert_eq!(state.preview_target.as_ref().and_then(|a| a.theme_choice()), None);
+        assert_eq!(state.rows[10].sub.as_deref(), Some("当前 · 半透明毛玻璃"));
+        assert!(state.rows[10].sub_current);
+        assert_eq!(state.rows[9].sub.as_deref(), Some("默认不透明底"));
+        assert!(!state.rows[9].sub_current);
     }
 
     impl ViewAction {

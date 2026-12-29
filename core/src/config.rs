@@ -11,6 +11,33 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_ACCELERATOR: &str = "Alt+Space";
+pub const DEFAULT_MATERIAL: &str = "opaque";
+
+/// Window material preference (`opaque` | `acrylic`). Stored as text in settings.json
+/// so unknown future values never fail JSON parsing; runtime interpretation falls back
+/// to `Opaque` for anything unrecognized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaterialPref {
+    Opaque,
+    Acrylic,
+}
+
+impl MaterialPref {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MaterialPref::Opaque => "opaque",
+            MaterialPref::Acrylic => "acrylic",
+        }
+    }
+
+    /// Parse config text: case-insensitive, surrounding whitespace ignored, invalid -> Opaque.
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "acrylic" => MaterialPref::Acrylic,
+            _ => MaterialPref::Opaque,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -49,6 +76,8 @@ pub struct Config {
     pub sources: SourcesConfig,
     #[serde(default = "Config::default_theme")]
     pub theme: String,
+    #[serde(default = "Config::default_material")]
+    pub material: String,
     #[serde(default)]
     pub colors: HashMap<String, String>,
 }
@@ -63,6 +92,9 @@ impl Config {
     fn default_theme() -> String {
         "auto".to_string()
     }
+    fn default_material() -> String {
+        DEFAULT_MATERIAL.to_string()
+    }
 }
 
 impl Default for Config {
@@ -74,6 +106,7 @@ impl Default for Config {
             result_rows: 6,
             sources: SourcesConfig::default(),
             theme: "auto".to_string(),
+            material: DEFAULT_MATERIAL.to_string(),
             colors: HashMap::new(),
         }
     }
@@ -101,6 +134,8 @@ pub const DEFAULT_SETTINGS_TEMPLATE: &str = r#"{
   },
   // 主题：auto = 跟随 Windows 的浅色/深色；也可固定为 light 或 dark。改后立即生效
   "theme": "auto",
+  // 窗口材质：opaque = 不透明（默认）；acrylic = 半透明毛玻璃（仅主窗口，右键菜单保持不透明）。改后立即生效
+  "material": "opaque",
   // 自定义配色：令牌名 → 任意 CSS 颜色，留空/缺省 = 用当前主题的默认值。改后立即生效
   // 也可在启动器里输入 /theme，从内置配色预设一键套用（会写满下面这些项）
   // 全部 17 项互相独立：改一项不会带动其他项，要整套换色就逐项给
@@ -174,6 +209,14 @@ impl ConfigStore {
             return Err(format!("未知主题：{theme}（可用：auto / light / dark）"));
         }
         self.patch_settings("theme", &format!("\"{value}\""))
+    }
+
+    pub fn set_material(&self, material: &str) -> Result<Config, String> {
+        let value = material.trim().to_ascii_lowercase();
+        if !matches!(value.as_str(), "opaque" | "acrylic") {
+            return Err(format!("未知材质：{material}（可用：opaque / acrylic）"));
+        }
+        self.patch_settings("material", &format!("\"{value}\""))
     }
 
     pub fn set_palette(&self, theme: &str, colors: &HashMap<String, String>) -> Result<Config, String> {
@@ -480,6 +523,38 @@ mod tests {
         let cfg: Config = json5::from_str(DEFAULT_SETTINGS_TEMPLATE).unwrap();
         assert_eq!(cfg.sources, SourcesConfig::default());
         assert_eq!(cfg.result_rows, 6);
+        assert_eq!(cfg.material, "opaque");
+        assert!(DEFAULT_SETTINGS_TEMPLATE.contains("窗口材质"));
+    }
+
+    #[test]
+    fn material_defaults_invalid_fallback_and_set_material_keeps_comments() {
+        let missing: Config = json5::from_str("{}").unwrap();
+        assert_eq!(missing.material, "opaque");
+        assert_eq!(MaterialPref::parse(&missing.material), MaterialPref::Opaque);
+
+        let illegal: Config = json5::from_str(r#"{"material": "mica"}"#).unwrap();
+        assert_eq!(illegal.material, "mica"); // raw text preserved in struct
+        assert_eq!(MaterialPref::parse(&illegal.material), MaterialPref::Opaque); // effective fallback opaque
+        assert_eq!(MaterialPref::parse(" Acrylic "), MaterialPref::Acrylic);
+        assert_eq!(MaterialPref::parse("opaque"), MaterialPref::Opaque);
+
+        let dir = std::env::temp_dir().join(format!("xon-material-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ConfigStore::new(dir.clone());
+        store.write_default_template().unwrap();
+        let updated = store.set_material("acrylic").unwrap();
+        assert_eq!(updated.material, "acrylic");
+        let text = std::fs::read_to_string(store.settings_path()).unwrap();
+        assert!(store.is_own_write(&text));
+        assert!(text.contains("// 窗口材质"), "template comment must survive set_material: {text}");
+        assert!(text.contains("\"material\": \"acrylic\""), "{text}");
+        assert_eq!(json5::from_str::<Config>(&text).unwrap().material, "acrylic");
+
+        assert!(store.set_material("mica").is_err());
+        let back = store.set_material("opaque").unwrap();
+        assert_eq!(back.material, "opaque");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
