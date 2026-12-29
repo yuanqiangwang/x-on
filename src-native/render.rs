@@ -562,6 +562,9 @@ impl Renderer {
         self.overlay_target = None;
         self.buf_w = 0;
         self.buf_h = 0;
+        self.solid_buf.release();
+        self.shape_buf.release();
+        self.mask_buf.release();
         unsafe { self.release_ulw() };
     }
 
