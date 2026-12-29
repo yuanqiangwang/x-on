@@ -105,14 +105,16 @@ pub(crate) fn force_opaque_alpha(pixels: &mut [u32]) {
 }
 
 /// Named Acrylic tint alpha for the `bg` token (17 token definitions stay unchanged).
-/// Tuned by measuring `muted` WCAG contrast on saturated fancy-wallpaper blur patches:
-/// - Dark 0.80 / 0.84 / 0.88 measured muted CR ~3.8 / 4.1 / 4.4 because the residual transmission
-///   of bright DWM blur raised tint luminance from ~14 to ~22; 0.91 brings local patches to >=4.5
-///   while `DWMSBT_TRANSIENTWINDOW` still renders visible soft blurred wallpaper color fields.
-/// - Light 0.91 (~232): light `muted` (#5b6b60) and ocean muted (#708ba0 on light) need a high
-///   floor luminance over bright/dark multicolored blur; 0.91 measured CR ~4.55–4.99 on samples.
-pub const ACRYLIC_BG_ALPHA_DARK: f32 = 0.91;
-pub const ACRYLIC_BG_ALPHA_LIGHT: f32 = 0.91;
+/// `DWMSBT_TRANSIENTWINDOW` already applies DWM's own system tint (measured mapping a pure white
+/// backdrop to ~(146,146,146) and pure black to ~(54,54,54)), so our `bg` tint alpha multiplies
+/// an already-tinted backdrop rather than raw desktop pixels:
+/// - Dark 0.72: at 0.91 only ~4% of the desktop survived (white vs black swing ~8 RGB levels,
+///   visually indistinguishable from opaque). At 0.72 white/black swing is ~26 levels and colored
+///   wallpapers/windows produce clear frosted hue bleed while dark-theme `muted` stays legible.
+/// - Light 0.80: light `bg` tint is bright so dark text keeps high contrast over 0.80 while
+///   blurred wallpaper color still shows around ~20% of DWM's backdrop.
+pub const ACRYLIC_BG_ALPHA_DARK: f32 = 0.72;
+pub const ACRYLIC_BG_ALPHA_LIGHT: f32 = 0.80;
 
 pub fn acrylic_bg_alpha(dark: bool) -> f32 {
     if dark { ACRYLIC_BG_ALPHA_DARK } else { ACRYLIC_BG_ALPHA_LIGHT }
@@ -1021,6 +1023,13 @@ impl Renderer {
             let bg_rgb = blend_rgb(self.colors.bg, self.colors.bg);
             let full = RECT { left: 0, top: 0, right: pw, bottom: ph };
             if self.acrylic {
+                // Reset the reused render-target DIB to (0,0,0,0) before compositing this frame.
+                // Without this, source-over AlphaBlend accumulates alpha every frame
+                // (232 -> 253 -> 254 -> 255) and the window turns fully opaque after a few frames.
+                // GDI FillRect with a black brush writes exact 0x00000000 into a 32bpp DIB.
+                let clear_brush = solid_brush((0, 0, 0));
+                FillRect(mdc, &full, clear_brush);
+                let _ = DeleteObject(HGDIOBJ(clear_brush.0));
                 let tint = self.bg_tint_rgba(bg_rgb);
                 self.fill_premul_rect(mdc, full, tint);
             } else {
@@ -1427,6 +1436,45 @@ mod tests {
         // Pixels far from any glyph (top-left corner area outside text bounds) keep tint alpha.
         let far = px[5 * 200 + 195];
         assert_eq!(far >> 24, expected_a);
+    }
+
+    #[test]
+    fn acrylic_repeated_render_keeps_tint_alpha_stable() {
+        use windows::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE};
+        use windows::Win32::UI::Controls::MARGINS;
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, SetWindowPos, DestroyWindow, WS_EX_LAYERED, WS_POPUP, SWP_NOZORDER, SWP_SHOWWINDOW};
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED, windows::core::w!("STATIC"), windows::core::w!("xon_test"),
+                WS_POPUP, 50, 50, 640, 94, None, None, None, None,
+            ).unwrap();
+            let _ = SetWindowPos(hwnd, None, 50, 50, 640, 94, SWP_NOZORDER | SWP_SHOWWINDOW);
+            let m = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+            DwmExtendFrameIntoClientArea(hwnd, &m).unwrap();
+            let mut bt = DWMSBT_TRANSIENTWINDOW;
+            DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &mut bt as *mut _ as *const core::ffi::c_void, 4).unwrap();
+
+            let tm = xon_core::theme::ThemeModule::new(xon_core::theme::ThemeMode::Dark);
+            let mut colors = xon_core::theme::resolved_colors(&tm.appearance());
+            // use user's ocean bg #071018 to match repro
+            colors.bg = [7.0/255.0, 16.0/255.0, 24.0/255.0, 1.0];
+            let mut r = Renderer::new(hwnd, 96.0, "Microsoft YaHei", colors).expect("renderer");
+            r.set_material_mode(true, true);
+            let edit = crate::edit::EditBuffer::new();
+            let footer = xon_core::view::FooterView::default();
+            r.render(hwnd, &edit, &[], false, &footer, &HashMap::new(), None, &|_| 255, PresentParams { window_alpha: 255, dst_pos: None }).unwrap();
+
+            let expected_a = (ACRYLIC_BG_ALPHA_DARK * 255.0).round() as u32;
+            for frame in 1..=5 {
+                r.render(hwnd, &edit, &[], false, &footer, &HashMap::new(), None, &|_| 255, PresentParams { window_alpha: 255, dst_pos: None }).unwrap();
+                let ulw_p0 = *(r.ulw_bits as *const u32).add(20 * 640 + 580);
+                let ulw_p1 = *(r.ulw_bits as *const u32).add(47 * 640 + 320);
+                assert_eq!(ulw_p0 >> 24, expected_a, "frame {frame} background alpha must stay constant (got {ulw_p0:08x})");
+                assert_eq!(ulw_p1 >> 24, expected_a, "frame {frame} mid alpha must stay constant (got {ulw_p1:08x})");
+                assert_eq!(ulw_p0 & 0x00ff_ffff, premul_u32([7.0/255.0, 16.0/255.0, 24.0/255.0, acrylic_bg_alpha(true)], 1.0) & 0x00ff_ffff);
+            }
+            let _ = DestroyWindow(hwnd);
+        }
     }
 
     unsafe fn read_target_bgra(target: &IDWriteBitmapRenderTarget, w: i32, h: i32) -> Vec<u32> {
