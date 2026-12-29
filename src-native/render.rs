@@ -107,12 +107,24 @@ pub(crate) fn force_opaque_alpha(pixels: &mut [u32]) {
 /// Named Acrylic tint alpha for the `bg` token (17 token definitions stay unchanged).
 /// The main window is a layered ULW window, so this tint composites directly over the real
 /// desktop behind it (DWM's system backdrop is kept off there):
-/// - Dark 0.72: ~28% of whatever is behind the window shows through, giving clear wallpaper /
-///   window color bleed while dark-theme text stays legible.
-/// - Light 0.80: light `bg` tint is bright so dark text keeps contrast while ~20% of the
+/// - Dark 0.80: ~20% of whatever is behind the window shows through while the dark panel
+///   keeps enough body for foreground rows to stand out over bright/variegated wallpapers.
+/// - Light 0.85: light `bg` tint is bright so dark text keeps contrast while ~15% of the
 ///   desktop still shows through.
-pub const ACRYLIC_BG_ALPHA_DARK: f32 = 0.72;
-pub const ACRYLIC_BG_ALPHA_LIGHT: f32 = 0.80;
+pub const ACRYLIC_BG_ALPHA_DARK: f32 = 0.80;
+pub const ACRYLIC_BG_ALPHA_LIGHT: f32 = 0.85;
+
+/// Acrylic-only multipliers for low-alpha backing layers (theme token definitions stay
+/// unchanged; opaque mode keeps the raw token alphas so its pixel baseline cannot move).
+/// With the default dark tokens these map effective alpha:
+/// selected row fill 0.14 -> 0.24, selected row border 0.35 -> 0.55, hover 0.06 -> 0.10.
+const ACRYLIC_ROW_FILL_BOOST: f32 = 0.24 / 0.14;
+const ACRYLIC_ROW_BORDER_BOOST: f32 = 0.55 / 0.35;
+const ACRYLIC_HOVER_BOOST: f32 = 0.10 / 0.06;
+
+fn boost_alpha(c: [f32; 4], factor: f32) -> [f32; 4] {
+    [c[0], c[1], c[2], (c[3] * factor).clamp(0.0, 1.0)]
+}
 
 pub fn acrylic_bg_alpha(dark: bool) -> f32 {
     if dark { ACRYLIC_BG_ALPHA_DARK } else { ACRYLIC_BG_ALPHA_LIGHT }
@@ -250,16 +262,16 @@ impl PremulBuf {
         }
     }
 
-    /// Convert current white-on-black mask pixels (x..x+w, y..y+h) into premultiplied color.
-    /// Reads the DIB section bits directly (no `GetDIBits` on a selected bitmap).
-    fn mask_to_premul(&mut self, w: i32, h: i32, rgba: [f32; 4]) {
+    /// Convert the white-on-black coverage mask in `mask` into premultiplied color in `self`
+    /// (w×h pixels). Reads the mask DIB bits directly, not `self`'s own prior contents.
+    fn premul_from_mask(&mut self, mask: &PremulBuf, w: i32, h: i32, rgba: [f32; 4]) {
         unsafe {
-            let base = self.bits as *mut u32;
+            let dst = self.bits as *mut u32;
+            let src = mask.bits as *const u32;
             for y in 0..h {
                 for x in 0..w {
-                    let off = (y * self.w + x) as usize;
-                    let cov = (*base.add(off) & 0xff) as f32 / 255.0;
-                    *base.add(off) = premul_u32(rgba, cov);
+                    let cov = (*src.add((y * mask.w + x) as usize) & 0xff) as f32 / 255.0;
+                    *dst.add((y * self.w + x) as usize) = premul_u32(rgba, cov);
                 }
             }
         }
@@ -424,7 +436,7 @@ impl Renderer {
                 SelectObject(self.mask_buf.dc, old_br);
                 let _ = DeleteObject(HGDIOBJ(brush.0));
             }
-            self.shape_buf.mask_to_premul(w, h, fc);
+            self.shape_buf.premul_from_mask(&self.mask_buf, w, h, fc);
         } else {
             self.shape_buf.clear_px(w, h);
         }
@@ -1230,8 +1242,14 @@ impl Renderer {
                     };
                     if sel_t > 0.001 {
                         let mut row_color = self.colors.accent_row;
-                        row_color[3] *= sel_t;
                         let mut dim_color = self.colors.accent_dim;
+                        if self.acrylic {
+                            // Strengthen the backing layers on translucent glass so the
+                            // selected row reads as a solid subject (opaque path untouched).
+                            row_color = boost_alpha(row_color, ACRYLIC_ROW_FILL_BOOST);
+                            dim_color = boost_alpha(dim_color, ACRYLIC_ROW_BORDER_BOOST);
+                        }
+                        row_color[3] *= sel_t;
                         dim_color[3] *= sel_t;
                         if self.acrylic {
                             self.draw_round_rect_premul(mdc, cl, ct, cr2 - cl, cb - ct, d, scale, Some(row_color), Some(dim_color));
@@ -1248,7 +1266,8 @@ impl Renderer {
                         }
                     } else if r.hover {
                         if self.acrylic {
-                            self.draw_round_rect_premul(mdc, cl, ct, cr2 - cl, cb - ct, d, scale, Some(self.colors.hover), None);
+                            let hover = boost_alpha(self.colors.hover, ACRYLIC_HOVER_BOOST);
+                            self.draw_round_rect_premul(mdc, cl, ct, cr2 - cl, cb - ct, d, scale, Some(hover), None);
                         } else {
                             let fill = solid_brush(blend_over_u8(self.colors.hover, bg_rgb));
                             let old_br = SelectObject(mdc, HGDIOBJ(fill.0));
@@ -1563,6 +1582,53 @@ mod tests {
             }
             let _ = DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn acrylic_backing_boost_scales_token_alpha_without_touching_rgb() {
+        // Default dark theme tokens: 0.14 / 0.35 / 0.06 map to 0.24 / 0.55 / 0.10.
+        let row = boost_alpha([0.24, 1.0, 0.62, 0.14], ACRYLIC_ROW_FILL_BOOST);
+        assert!((row[3] - 0.24).abs() < 1e-6, "row fill -> 0.24, got {}", row[3]);
+        assert_eq!(&row[..3], &[0.24, 1.0, 0.62], "RGB must be untouched");
+        let border = boost_alpha([0.24, 1.0, 0.62, 0.35], ACRYLIC_ROW_BORDER_BOOST);
+        assert!((border[3] - 0.55).abs() < 1e-6, "row border -> 0.55, got {}", border[3]);
+        let hover = boost_alpha([0.65, 0.74, 0.68, 0.06], ACRYLIC_HOVER_BOOST);
+        assert!((hover[3] - 0.10).abs() < 1e-6, "hover -> 0.10, got {}", hover[3]);
+        // Clamp protects custom themes whose token alpha is already near opaque.
+        assert_eq!(boost_alpha([0.0, 0.0, 0.0, 0.9], ACRYLIC_HOVER_BOOST)[3], 1.0);
+        // Opaque baseline is untouched: raw 0.14 token still packs to alpha 36.
+        assert_eq!(premul_u32([0.24, 1.0, 0.62, 0.14], 1.0) >> 24, 36);
+    }
+
+    #[test]
+    fn acrylic_round_rect_fill_composites_mask_alpha() {
+        let tm = xon_core::theme::ThemeModule::new(xon_core::theme::ThemeMode::Dark);
+        let colors = xon_core::theme::resolved_colors(&tm.appearance());
+        let mut r = Renderer::new(HWND::default(), 96.0, "Microsoft YaHei", colors).expect("renderer");
+        let target = r.text.create_target(80, 60, 1.0).expect("target");
+        let mdc = unsafe { target.GetMemoryDC() };
+        unsafe {
+            let b = solid_brush((0, 0, 0));
+            FillRect(mdc, &RECT { left: 0, top: 0, right: 80, bottom: 60 }, b);
+            let _ = DeleteObject(HGDIOBJ(b.0));
+        }
+        // Acrylic selected-row fill (+ boosted 0.24 alpha) with a border on top.
+        r.draw_round_rect_premul(
+            mdc,
+            4,
+            4,
+            48,
+            36,
+            8,
+            1.0,
+            Some([0.24, 1.0, 0.62, 0.24]),
+            Some([0.24, 1.0, 0.62, 0.55]),
+        );
+        let px = unsafe { read_target_bgra(&target, 80, 60) };
+        let center = px[22 * 80 + 28];
+        let a = center >> 24;
+        assert!((a as i32 - 61).abs() <= 1, "fill must composite ~0.24 alpha (61), got {a} ({center:08x})");
+        assert_eq!(px[4 * 80 + 4] >> 24, 0, "corner outside rounded rect must stay empty");
     }
 
     unsafe fn read_target_bgra(target: &IDWriteBitmapRenderTarget, w: i32, h: i32) -> Vec<u32> {
