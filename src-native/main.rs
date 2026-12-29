@@ -21,11 +21,12 @@ use windows::Win32::UI::TextServices::{
     TF_PROFILETYPE_INPUTPROCESSOR, TF_PROFILETYPE_KEYBOARDLAYOUT,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, GlobalFree, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, COLORREF,
+    CloseHandle, GetLastError, GlobalFree, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
     ERROR_ALREADY_EXISTS, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, FONT_CHARSET, LOGFONTW, MONITORINFO,
@@ -62,9 +63,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateCaret, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
     GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, IsWindowVisible,
     KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetCaretPos, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     CREATESTRUCTW, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HWND_TOPMOST, IDC_ARROW,
-    LWA_ALPHA, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WA_INACTIVE,
+    MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WA_INACTIVE,
     WM_TIMER, WS_EX_LAYERED, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CHAR,
     WM_CLOSE, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY,
     WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY, WM_IME_SETCONTEXT,
@@ -269,6 +270,7 @@ struct App {
     hotkey_registered: bool,
     visible: bool,
     last_hwnd: isize,
+    window_alpha: u8,
     show_anim: Option<ShowAnim>,
     sel_anim: Option<SelAnim>,
     last_cursor: Option<(i32, i32)>,
@@ -327,6 +329,7 @@ impl App {
             hotkey_registered: false,
             visible: false,
             last_hwnd: 0,
+            window_alpha: 255,
             show_anim: None,
             sel_anim: None,
             last_cursor: None,
@@ -384,12 +387,20 @@ impl App {
         let colors = xon_core::theme::resolved_colors(appearance);
         if self.last_hwnd != 0 {
             let c = render::border_colorref(&colors);
+            let dark: i32 = if appearance.theme == xon_core::theme::ThemeMode::Dark { 1 } else { 0 };
             unsafe {
+                let hwnd = HWND(self.last_hwnd as *mut c_void);
                 let _ = DwmSetWindowAttribute(
-                    HWND(self.last_hwnd as *mut c_void),
+                    hwnd,
                     DWMWA_BORDER_COLOR,
                     &c as *const _ as *const c_void,
                     std::mem::size_of_val(&c) as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    &dark as *const _ as *const c_void,
+                    std::mem::size_of_val(&dark) as u32,
                 );
             }
         }
@@ -433,9 +444,12 @@ impl App {
         let Some(a) = self.show_anim.take() else { return };
         unsafe {
             let _ = KillTimer(Some(hwnd), TIMER_SHOW);
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            self.window_alpha = 255;
             let (pw, ph) = layout::window_px(self.dpi, self.logical_h);
             let _ = SetWindowPos(hwnd, None, a.x, a.y, pw, ph, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        if self.visible {
+            self.draw(hwnd);
         }
     }
 
@@ -466,13 +480,10 @@ impl App {
                 return;
             }
             let e = ease_out(t);
-            let alpha = (255.0 * e).round().clamp(1.0, 255.0) as u8;
+            self.window_alpha = (255.0 * e).round().clamp(1.0, 255.0) as u8;
             let rise = (SHOW_RISE_DIP * self.dpi / 96.0).round() as i32;
             let yy = y + ((rise as f32) * (1.0 - e)).round() as i32;
-            unsafe {
-                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
-                let _ = SetWindowPos(hwnd, None, x, yy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            }
+            self.draw_at(hwnd, Some((x, yy)));
         } else if id == TIMER_SEL {
             let Some(start) = self.sel_anim.as_ref().map(|a| a.start) else { return };
             if start.elapsed().as_secs_f32() * 1000.0 >= SEL_ANIM_MS {
@@ -804,6 +815,10 @@ impl App {
     }
 
     fn draw(&mut self, hwnd: HWND) {
+        self.draw_at(hwnd, None);
+    }
+
+    fn draw_at(&mut self, hwnd: HWND, dst_pos: Option<(i32, i32)>) {
         if self.renderer.is_none() {
             let colors = xon_core::theme::resolved_colors(&self.theme_module.appearance());
             match Renderer::new(hwnd, self.dpi, &self.cfg.font, colors) {
@@ -835,6 +850,7 @@ impl App {
                 &self.icon_pixels,
                 sel_anim,
                 &icon_alpha,
+                render::PresentParams { window_alpha: self.window_alpha, dst_pos },
             ) {
                 self.trace("render_err", &format!("{e:?}"));
             }
@@ -895,7 +911,7 @@ impl App {
             let y = mi.rcWork.top + (wh - ph).max(0) / 2;
 
             let rise = (SHOW_RISE_DIP * scale_of(self.dpi)).round() as i32;
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+            self.window_alpha = 0;
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y + rise, pw, ph, SWP_NOACTIVATE);
             self.visible = true;
             let _ = ShowWindow(hwnd, SW_SHOW);
@@ -2221,13 +2237,8 @@ fn main() {
             &pref as *const _ as *const c_void,
             std::mem::size_of_val(&pref) as u32,
         );
-        let border = render::border_colorref(&xon_core::theme::resolved_colors(&app.theme_module.appearance()));
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            &border as *const _ as *const c_void,
-            std::mem::size_of_val(&border) as u32,
-        );
+        let initial_appearance = app.theme_module.appearance();
+        app.apply_appearance(&initial_appearance);
 
         // Tray icon (tooltip carries current accelerator, restart-to-change matches config).
         app.tray = Some(Tray::new(hwnd, &format!("xon — {}", app.cfg.accelerator)));

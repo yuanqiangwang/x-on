@@ -7,17 +7,18 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 
-use windows::Win32::Foundation::{COLORREF, HWND, RECT};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::DirectWrite::IDWriteBitmapRenderTarget;
 use windows::Win32::Graphics::Gdi::{
-    AlphaBlend, BitBlt, CreateCompatibleDC, CreateDIBSection, CreatePen, CreateSolidBrush,
-    DeleteDC, DeleteObject, Ellipse, FillRect, GetStockObject, GradientFill, LineTo, MoveToEx, RoundRect,
-    SelectObject, SetBkMode, SetStretchBltMode, AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO,
-    BLENDFUNCTION, DIB_RGB_COLORS, GRADIENT_FILL_RECT_H, GRADIENT_RECT, HBITMAP, HBRUSH, HDC, HGDIOBJ,
-    HPEN, HALFTONE, NULL_BRUSH, NULL_PEN, PS_SOLID, SRCCOPY, TRANSPARENT, TRIVERTEX,
+    AlphaBlend, CreateCompatibleDC, CreateDIBSection, CreatePen, CreateSolidBrush, DeleteDC,
+    DeleteObject, Ellipse, FillRect, GetCurrentObject, GetDIBits, GetStockObject, GradientFill, LineTo,
+    MoveToEx, RoundRect, SelectObject, SetBkMode, SetStretchBltMode, AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB,
+    BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS, GRADIENT_FILL_RECT_H, GRADIENT_RECT,
+    HBITMAP, HBRUSH, HDC, HGDIOBJ, HPEN, HALFTONE, NULL_BRUSH, NULL_PEN, OBJ_BITMAP, PS_SOLID, TRANSPARENT,
+    TRIVERTEX,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, UpdateLayeredWindow, ULW_ALPHA};
 
 use crate::edit::{floor_boundary, EditBuffer};
 use crate::text::{FontId, HAlign, TextSystem};
@@ -35,6 +36,14 @@ pub struct SelectionAnim {
     pub progress: f32,
 }
 
+/// Layered-window presentation parameters: window-level fade alpha (`SourceConstantAlpha`)
+/// and an optional screen-space target position (used by the wake rise animation).
+#[derive(Clone, Copy, Debug)]
+pub struct PresentParams {
+    pub window_alpha: u8,
+    pub dst_pos: Option<(i32, i32)>,
+}
+
 pub struct Renderer {
     text: TextSystem,
     font_name: String,
@@ -45,6 +54,12 @@ pub struct Renderer {
     target: Option<IDWriteBitmapRenderTarget>,
     buf_w: i32,
     buf_h: i32,
+    ulw_dc: HDC,
+    ulw_bmp: HBITMAP,
+    ulw_old_bmp: HGDIOBJ,
+    ulw_bits: *mut c_void,
+    ulw_w: i32,
+    ulw_h: i32,
     bitmaps: HashMap<String, (HBITMAP, i32, i32)>,
 }
 
@@ -52,9 +67,13 @@ impl Drop for Renderer {
     fn drop(&mut self) {
         unsafe {
             self.release_buffer();
+            self.release_ulw();
             self.clear_bitmaps();
             if !self.bmp_dc.0.is_null() {
                 let _ = DeleteDC(self.bmp_dc);
+            }
+            if !self.ulw_dc.0.is_null() {
+                let _ = DeleteDC(self.ulw_dc);
             }
         }
     }
@@ -65,6 +84,14 @@ pub(crate) fn blend_rgb(c: [f32; 4], bg: [f32; 4]) -> (u8, u8, u8) {
     let a = c[3].clamp(0.0, 1.0);
     let ch = |f: f32, b: f32| ((f * a + b * (1.0 - a)).clamp(0.0, 1.0) * 255.0).round() as u8;
     (ch(c[0], bg[0]), ch(c[1], bg[1]), ch(c[2], bg[2]))
+}
+
+/// Force every BGRA pixel's alpha byte to 255 (little-endian `0xAARRGGBB`), keeping RGB intact.
+/// At alpha = 255 premultiplied RGB equals straight RGB.
+pub(crate) fn force_opaque_alpha(pixels: &mut [u32]) {
+    for p in pixels {
+        *p |= 0xFF00_0000;
+    }
 }
 
 pub(crate) fn to_colorref(rgb: (u8, u8, u8)) -> COLORREF {
@@ -124,6 +151,12 @@ impl Renderer {
                 target: None,
                 buf_w: 0,
                 buf_h: 0,
+                ulw_dc: CreateCompatibleDC(None),
+                ulw_bmp: HBITMAP::default(),
+                ulw_old_bmp: HGDIOBJ::default(),
+                ulw_bits: std::ptr::null_mut(),
+                ulw_w: 0,
+                ulw_h: 0,
                 bitmaps: HashMap::new(),
             })
         }
@@ -168,6 +201,92 @@ impl Renderer {
         self.target = None;
         self.buf_w = 0;
         self.buf_h = 0;
+        unsafe { self.release_ulw() };
+    }
+
+    unsafe fn release_ulw(&mut self) {
+        if !self.ulw_dc.0.is_null() && !self.ulw_old_bmp.0.is_null() {
+            let _ = SelectObject(self.ulw_dc, self.ulw_old_bmp);
+            self.ulw_old_bmp = HGDIOBJ::default();
+        }
+        if !self.ulw_bmp.0.is_null() {
+            let _ = DeleteObject(HGDIOBJ(self.ulw_bmp.0));
+            self.ulw_bmp = HBITMAP::default();
+        }
+        self.ulw_bits = std::ptr::null_mut();
+        self.ulw_w = 0;
+        self.ulw_h = 0;
+    }
+
+    unsafe fn ensure_ulw(&mut self, pw: i32, ph: i32) -> windows::core::Result<()> {
+        if self.ulw_w == pw && self.ulw_h == ph && !self.ulw_bmp.0.is_null() && !self.ulw_bits.is_null() {
+            return Ok(());
+        }
+        self.release_ulw();
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = pw;
+        bmi.bmiHeader.biHeight = -ph;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB.0 as u32;
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let hbmp = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        let prev = SelectObject(self.ulw_dc, HGDIOBJ(hbmp.0));
+        self.ulw_bmp = hbmp;
+        self.ulw_old_bmp = prev;
+        self.ulw_bits = bits;
+        self.ulw_w = pw;
+        self.ulw_h = ph;
+        Ok(())
+    }
+
+    /// Present the rendered 32bpp frame via `UpdateLayeredWindow` (`ULW_ALPHA`).
+    ///
+    /// Opaque mode writes alpha = 255 into every pixel (premultiplied RGB equals straight RGB
+    /// at alpha 255); `window_alpha` drives the 100ms wake fade through `SourceConstantAlpha`.
+    unsafe fn present_ulw(
+        &mut self,
+        hwnd: HWND,
+        mdc: HDC,
+        pw: i32,
+        ph: i32,
+        present: PresentParams,
+    ) -> windows::core::Result<()> {
+        self.ensure_ulw(pw, ph)?;
+        let hobj = GetCurrentObject(mdc, OBJ_BITMAP);
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = pw;
+        bmi.bmiHeader.biHeight = -ph;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB.0 as u32;
+        GetDIBits(mdc, HBITMAP(hobj.0), 0, ph as u32, Some(self.ulw_bits), &mut bmi, DIB_RGB_COLORS);
+
+        let pixels = std::slice::from_raw_parts_mut(self.ulw_bits as *mut u32, (pw * ph) as usize);
+        force_opaque_alpha(pixels);
+
+        let size = SIZE { cx: pw, cy: ph };
+        let src_pt = POINT { x: 0, y: 0 };
+        let dst_pt = present.dst_pos.map(|(x, y)| POINT { x, y });
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: present.window_alpha,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        UpdateLayeredWindow(
+            hwnd,
+            None,
+            dst_pt.as_ref().map(|p| p as *const POINT),
+            Some(&size),
+            Some(self.ulw_dc),
+            Some(&src_pt),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        )
     }
 
     fn draw_text(
@@ -448,6 +567,7 @@ impl Renderer {
         icons: &HashMap<String, (Vec<u8>, u32, u32)>,
         sel_anim: Option<SelectionAnim>,
         icon_alpha: &dyn Fn(&str) -> u8,
+        present: PresentParams,
     ) -> windows::core::Result<()> {
         unsafe {
             let mut cr = RECT::default();
@@ -714,11 +834,7 @@ impl Renderer {
 
             self.draw_footer(&target, footer, rows_for_footer);
 
-            let hdc = windows::Win32::Graphics::Gdi::GetDC(Some(hwnd));
-            if !hdc.0.is_null() {
-                let _ = BitBlt(hdc, 0, 0, pw, ph, Some(mdc), 0, 0, SRCCOPY);
-                let _ = windows::Win32::Graphics::Gdi::ReleaseDC(Some(hwnd), hdc);
-            }
+            self.present_ulw(hwnd, mdc, pw, ph, present)?;
         }
         Ok(())
     }
@@ -734,6 +850,18 @@ pub fn border_colorref(colors: &ResolvedColors) -> COLORREF {
 pub fn raised_border_colorref(colors: &ResolvedColors) -> COLORREF {
     let bg = blend_rgb(colors.bg_raised, colors.bg_raised);
     to_colorref(blend_over_u8(colors.border_raised, bg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn force_opaque_alpha_sets_only_alpha_byte() {
+        let mut px = [0x00112233u32, 0xFF445566u32, 0x80505060u32];
+        force_opaque_alpha(&mut px);
+        assert_eq!(px, [0xFF112233u32, 0xFF445566u32, 0xFF505060u32]);
+    }
 }
 
 fn inside_round_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> bool {
