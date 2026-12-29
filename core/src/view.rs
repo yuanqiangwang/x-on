@@ -555,7 +555,7 @@ mod tests {
         );
         assert_eq!(state.preview_target.as_ref().and_then(|a| a.theme_choice()), None);
         assert_eq!(state.rows[10].name, "材质 · Acrylic（浓度 80%）");
-        assert_eq!(state.rows[10].sub.as_deref(), Some("当前 · 半透明毛玻璃 · ←→ 调浓度"));
+        assert_eq!(state.rows[10].sub.as_deref(), Some("当前 · 半透明微透 · ←→ 调浓度"));
         assert!(state.rows[10].sub_current);
         assert_eq!(state.rows[9].sub.as_deref(), Some("默认不透明底"));
         assert!(!state.rows[9].sub_current);

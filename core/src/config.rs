@@ -169,7 +169,7 @@ pub const DEFAULT_SETTINGS_TEMPLATE: &str = r#"{
   },
   // 主题：auto = 跟随 Windows 的浅色/深色；也可固定为 light 或 dark。改后立即生效
   "theme": "auto",
-  // 窗口材质：opaque = 不透明（默认）；acrylic = 半透明毛玻璃（仅主窗口，右键菜单保持不透明）。改后立即生效
+  // 窗口材质：opaque = 不透明（默认）；acrylic = 半透明微透（仅主窗口，右键菜单保持不透明，无背景模糊）。改后立即生效
   "material": "opaque",
   // Acrylic 材质浓度（acrylic_opacity，可选数字）：仅 material = acrylic 时生效，深浅色共用该值
   // 有效范围 0.60–0.95；缺省 = 自动（深色 0.80 / 浅色 0.85）；非数字或越界视为非法，回退自动并保留原值

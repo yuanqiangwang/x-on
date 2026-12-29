@@ -475,7 +475,7 @@ impl App {
     fn update_acrylic_row_text(&mut self) {
         let pct = self.acrylic_percent();
         let is_cur = MaterialPref::parse(&self.cfg.material) == MaterialPref::Acrylic;
-        let hint = "半透明毛玻璃 · ←→ 调浓度";
+        let hint = "半透明微透 · ←→ 调浓度";
         for row in &mut self.view.rows {
             if matches!(row.action, RowAction::Option(CommandAction::Material(MaterialPref::Acrylic))) {
                 row.name = format!("材质 · Acrylic（浓度 {pct}%）");

@@ -33,13 +33,13 @@
 ## 亮点
 
 - **纯原生单文件** —— 直接基于 `windows` crate 调用 Win32 API，无 WebView2、无 Tauri/Electron、无 Node 依赖；发布产物是约 **2.74 MB** 的单个 `xon.exe`。
-- **极低开销** —— 隐藏闲置 CPU 为 `0%`；纯显隐及搜索后隐藏的闲置私有内存均稳定在 **10 MB 以内**（纯 GDI 双缓冲 DIB 绘制，ClearType 文字）。
+- **极低开销** —— 隐藏闲置 CPU 为 `0%`；纯显隐及搜索后隐藏的闲置私有内存均稳定在 **10 MB 以内**（预乘 alpha DIB 整帧经 `UpdateLayeredWindow` 上屏，DirectWrite Natural 灰阶文字）。
 - **拼音优先** —— 全拼、首字母、词首缩写多路并行；精确命中优先，输入汉字时抑制同音干扰，模糊子序列设门槛防刷屏。
 - **英文直达** —— 本地化条目自动补英文别名，`control panel`、`calc`、`devmgmt.msc` 均可命中。
 - **完整中文输入法（TSF）** —— 支持小狼毫等纯 TSF 输入法：拼音合成串与下划线内联绘制在输入框内、光标移动与选区、上屏不丢字、候选窗位置由输入法结合真实光标位置原生定位、合成中 `Esc` 只取消合成不关闭窗口。
 - **五类数据源** —— 开始菜单快捷方式、便携应用、系统功能、Store/UWP 应用、PATH 命令，均可独立开关；图标按显示器物理像素精确提取，高 DPI 下 1:1 清晰显示。
 - **原生集成** —— 全局热键可配、单实例二次唤起、失焦自动隐藏、多显示器与不同缩放比例（PerMonitorV2）适配；跟随主题配色的自绘右键菜单、系统托盘菜单、开机自启。
-- **主题与配色** —— 跟随系统深浅色实时切换；内置 5 套配色预设，`/theme` 中上下移动实时预览、回车写盘（保留原配置注释），全部配色令牌可逐项覆盖。
+- **主题、配色与材质** —— 跟随系统深浅色实时切换；内置 5 套配色预设，`/theme` 中上下移动实时预览、回车写盘（保留原配置注释），全部配色令牌可逐项覆盖。主窗口材质可选不透明（默认）或半透明微透（`acrylic`，浓度可调；无背景模糊，不是真毛玻璃），环境不支持时自动回退不透明。
 
 ## 匹配引擎
 
@@ -75,7 +75,7 @@
 
 输入 `/` 可直接使用内置指令：
 
-- **`/theme`** —— 主题与配色预设（深海蓝、琥珀、赛博紫、纸墨、石墨，以及「默认配色」）：移动选中实时预览，回车写入配置。
+- **`/theme`** —— 主题、配色预设（深海蓝、琥珀、赛博紫、纸墨、石墨，以及「默认配色」）与窗口材质（末尾两行「材质 · 不透明 / 材质 · Acrylic」）：移动选中实时预览，回车写入配置；选中 Acrylic 行时用 `←`/`→` 调浓度（实时预览不写盘，移开恢复，回车提交）。
 - **`/light` / `/dark` / `/auto`** —— 立即切换浅色 / 深色 / 跟随 Windows。
 - **`/config`** —— 直接用默认编辑器打开 `settings.json`。
 
@@ -137,7 +137,7 @@ pwsh -File benchmarks/bench.ps1 -ExePath target/release/xon.exe -HotkeyKey F12
 
 ## 项目结构
 
-- `src-native/` —— Win32 程序入口与窗口过程（`main.rs`）、GDI 双缓冲 DIB 渲染器（`render.rs`，文字经 `text.rs` 的 DirectWrite 位图目标绘制）、单行文本编辑缓冲（`edit.rs`）、自绘右键菜单（`menu.rs`）、系统托盘与原生菜单（`tray.rs`）、彩色 emoji 预渲染位图（`emoji_assets.rs`）。
+- `src-native/` —— Win32 程序入口与窗口过程（`main.rs`）、预乘 alpha DIB 渲染器（`render.rs`，整帧经 `UpdateLayeredWindow` 上屏，文字经 `text.rs` 的 DirectWrite 位图目标绘制）、窗口材质与环境回退检测（`material.rs`）、单行文本编辑缓冲（`edit.rs`）、自绘右键菜单（`menu.rs`）、系统托盘与原生菜单（`tray.rs`）、彩色 emoji 预渲染位图（`emoji_assets.rs`）。窗口与材质决策见 [ADR 0003](docs/adr/0003-native-window-and-material.md)。
 - `core/` —— 独立的 `xon-core` 库 crate：拼音匹配与评分、frecency、五源索引构建、配置读写（保留注释）、配色令牌与 `/` 指令解析、图标提取与缓存，不依赖窗口壳。
 - `assets/` —— 应用图标（`icon.ico`）与嵌入的 Windows manifest（`xon.manifest`）。
 - `benchmarks/` —— 黑盒基准脚本（`bench.ps1`）与最新测试结果（`results/latest.md`）。
@@ -147,7 +147,7 @@ pwsh -File benchmarks/bench.ps1 -ExePath target/release/xon.exe -HotkeyKey F12
 
 配置文件位于 `%APPDATA%\com.xon.launcher\settings.json`（支持 JSONC 注释）：
 
-- `font`、`resultRows`、`sources`、`theme`、`colors`、`autostart` 修改保存后**即时热生效**（`sources` 变化自动后台重建索引）。
+- `font`、`resultRows`、`sources`、`theme`、`material`、`acrylic_opacity`、`colors`、`autostart` 修改保存后**即时热生效**（`sources` 变化自动后台重建索引）。
 - `accelerator` 修改后需**重启生效**。
 
 ```jsonc
@@ -165,6 +165,8 @@ pwsh -File benchmarks/bench.ps1 -ExePath target/release/xon.exe -HotkeyKey F12
     "path": false              // PATH 命令（管理工具与英文别名）
   },
   "theme": "auto",             // auto / light / dark
+  "material": "opaque",        // opaque 不透明（默认）/ acrylic 半透明微透（仅主窗口，无背景模糊）
+  // "acrylic_opacity": 0.95,  // 可选，0.60–0.95；缺省自动（深色 0.80 / 浅色 0.85），非法值回退自动并保留原值
   "colors": {                  // 配色令牌覆盖，留空按主题预设取值
     "accent": "#ff7a45"
   }

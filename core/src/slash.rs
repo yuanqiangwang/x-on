@@ -108,7 +108,7 @@ pub fn build_commands() -> Vec<CommandDef> {
     });
     for (key, label, hint, emoji, m) in [
         ("opaque", "材质 · 不透明", "默认不透明底", "⬜", MaterialPref::Opaque),
-        ("acrylic", "材质 · Acrylic", "半透明毛玻璃", "💠", MaterialPref::Acrylic),
+        ("acrylic", "材质 · Acrylic", "半透明微透", "💠", MaterialPref::Acrylic),
     ] {
         theme_opts.push(CommandOption {
             search_key: key.to_string(),
@@ -258,7 +258,7 @@ mod tests {
 
         let expected_tail = [
             ("opaque", "材质 · 不透明", "默认不透明底", "⬜", MaterialPref::Opaque),
-            ("acrylic", "材质 · Acrylic", "半透明毛玻璃", "💠", MaterialPref::Acrylic),
+            ("acrylic", "材质 · Acrylic", "半透明微透", "💠", MaterialPref::Acrylic),
         ];
         for (j, (key, label, hint, emoji, mat)) in expected_tail.into_iter().enumerate() {
             let o = &opts[9 + j];

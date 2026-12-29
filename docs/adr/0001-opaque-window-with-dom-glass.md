@@ -1,8 +1,8 @@
 # ADR 0001 — 不透明窗口 + DOM 哑光毛玻璃
 
-- **Status**: Superseded（2026-12-28：已迁移至纯 Rust Win32 + GDI 原生窗口，不再使用 WebView2/DOM；本文保留为历史决策记录）
+- **Status**: Superseded by ADR 0003（2026-12-28 迁移至纯 Rust Win32 原生窗口，不再使用 WebView2/DOM；当前窗口与材质决策以 `0003-native-window-and-material.md` 为准，本文仅保留为历史决策记录，正文与配套实践均已作废）
 - **Date**: 2026-09-05
-- **Last reviewed**: 2026-12-28
+- **Last reviewed**: 2026-12-29（文档收敛时补 Superseded 指向）
 
 ## Context
 
@@ -71,3 +71,4 @@ v1 采用**不透明窗口**，毛玻璃观感用 DOM 绘制：深色半透明�
 | --- | --- |
 | 2026-09-05 | 初版：决定不透明窗口 + DOM 哑光毛玻璃 |
 | 2026-09-09 | 补充"WebView 是封闭盒子"这一根因；记录 `backgroundColor`、隐藏时复位、WebView2 版本基线三项配套实践；记录原生菜单实验与回退结论 |
+| 2026-12-29 | 文档收敛：Status 明确标注 Superseded by ADR 0003，正文保留为历史，不再维护 |
