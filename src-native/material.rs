@@ -6,7 +6,7 @@ use std::ffi::c_void;
 
 use windows::core::PCWSTR;
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmIsCompositionEnabled, DwmSetWindowAttribute,
+    DwmExtendFrameIntoClientArea, DwmFlush, DwmIsCompositionEnabled, DwmSetWindowAttribute,
     DWMWA_SYSTEMBACKDROP_TYPE, DWM_SYSTEMBACKDROP_TYPE, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
 };
 use windows::Win32::System::Registry::{
@@ -81,7 +81,8 @@ pub fn apply_backdrop(hwnd: windows::Win32::Foundation::HWND, acrylic: bool, for
                     std::mem::size_of_val(&st) as u32,
                 );
             }
-            let seq = acrylic_backdrop_sequence(IsWindowVisible(hwnd).as_bool());
+            let visible = IsWindowVisible(hwnd).as_bool();
+            let seq = acrylic_backdrop_sequence(visible);
             let set_st = |st: DWM_SYSTEMBACKDROP_TYPE| {
                 DwmSetWindowAttribute(
                     hwnd,
@@ -91,9 +92,18 @@ pub fn apply_backdrop(hwnd: windows::Win32::Foundation::HWND, acrylic: bool, for
                 )
             };
             set_st(seq[0])?;
+            if visible {
+                // Commit the DWMSBT_NONE removal in DWM before re-asserting TRANSIENTWINDOW.
+                // Without this flush both writes can land in one composition batch and DWM
+                // coalesces 3 -> 1 -> 3 into a no-op, leaving no backdrop visual mounted.
+                let _ = DwmFlush();
+            }
             let m = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
             DwmExtendFrameIntoClientArea(hwnd, &m)?;
             set_st(seq[1])?;
+            if visible {
+                let _ = DwmFlush();
+            }
             Ok(())
         } else {
             let st = DWMSBT_NONE;

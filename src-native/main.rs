@@ -1008,9 +1008,13 @@ impl App {
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y + rise, pw, ph, SWP_NOACTIVATE);
             self.visible = true;
             let _ = ShowWindow(hwnd, SW_SHOW);
-            // Re-apply material on the now-visible window while window_alpha is still 0:
-            // DWM detaches Acrylic on SW_HIDE and needs a live NONE->TRANSIENTWINDOW toggle
-            // on show to re-mount the backdrop layer for layered windows.
+            // Push the first ULW frame BEFORE mounting Acrylic: a never-presented layered
+            // window has no layered surface in DWM yet, and its first UpdateLayeredWindow
+            // recreates the layered visual and drops a backdrop mounted beforehand (which
+            // made only the very first wake after process launch stay opaque).
+            self.draw(hwnd);
+            // Re-apply material on the now-visible window with a live ULW surface while
+            // window_alpha is still 0: SW_HIDE detaches Acrylic, so toggle NONE->TRANSIENTWINDOW.
             let _ = self.apply_material_state(hwnd, true);
             force_foreground(hwnd);
             self.last_cursor = Some((pt.x, pt.y));
