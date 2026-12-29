@@ -17,13 +17,13 @@ use windows::Win32::UI::Controls::Dialogs::{
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, SHGetFileInfoW, SHFILEINFOW, SHGFI_FLAGS, NIF_ICON,
-    NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIIF_INFO, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, DestroyIcon, GetCursorInfo, LoadCursorW, LoadIconW,
     MessageBoxW, PostMessageW, SetCursor, SetForegroundWindow, ShowCursor,
     TrackPopupMenu, CURSOR_SHOWING, CURSORINFO, HMENU, IDC_ARROW, IDI_APPLICATION, MB_ICONINFORMATION,
-    MB_OK, MF_POPUP, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    MB_ICONQUESTION, MB_OK, MB_YESNO, IDYES, MF_POPUP, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     WM_NULL,
 };
 
@@ -31,6 +31,12 @@ pub const WM_TRAY: u32 = 0x8000 + 0x42; // WM_APP + 0x42
 
 pub const CM_RUN_ADMIN: usize = 101;
 pub const CM_REVEAL: usize = 102;
+pub const CM_SNIP_COPY_ACCOUNT: usize = 201;
+pub const CM_SNIP_COPY_PASSWORD: usize = 202;
+pub const CM_SNIP_COPY_BODY: usize = 203;
+pub const CM_SNIP_OPEN_ADDRESS: usize = 204;
+pub const CM_SNIP_EDIT: usize = 205;
+pub const CM_SNIP_DELETE: usize = 206;
 
 pub const TID_ADD_PORTABLE: usize = 1001;
 pub const TID_OPEN_CONFIG: usize = 1002;
@@ -39,6 +45,8 @@ pub const TID_CLEAR_USAGE: usize = 1004;
 pub const TID_CLEAR_ICONS: usize = 1005;
 pub const TID_ABOUT: usize = 1006;
 pub const TID_QUIT: usize = 1007;
+pub const TID_IMPORT_SNIPPETS: usize = 1008;
+pub const TID_NEW_SNIPPET: usize = 1009;
 
 pub enum MenuItem {
     Item(usize, String),
@@ -198,6 +206,69 @@ pub fn pick_exe_dialog(owner: HWND, modal_guard: &mut u32) -> Option<String> {
         filter.push(0);
         let title = wide("添加便携应用");
 
+        let mut buf = vec![0u16; 32768];
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: owner,
+            lpstrFilter: PCWSTR(filter.as_ptr()),
+            lpstrFile: windows::core::PWSTR(buf.as_mut_ptr()),
+            nMaxFile: buf.len() as u32,
+            lpstrTitle: PCWSTR(title.as_ptr()),
+            Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY,
+            ..Default::default()
+        };
+        *modal_guard += 1;
+        let ok = GetOpenFileNameW(&mut ofn).as_bool();
+        *modal_guard = modal_guard.saturating_sub(1);
+        if !ok {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..end]);
+        if s.is_empty() { None } else { Some(s) }
+    }
+}
+
+
+pub fn show_balloon(hwnd: HWND, title: &str, msg: &str) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO,
+        ..Default::default()
+    };
+    let t: Vec<u16> = title.encode_utf16().take(63).collect();
+    nid.szInfoTitle[..t.len()].copy_from_slice(&t);
+    let m: Vec<u16> = msg.encode_utf16().take(255).collect();
+    nid.szInfo[..m.len()].copy_from_slice(&m);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+pub fn confirm_yes_no(title: &str, msg: &str) -> bool {
+    let t = wide(title);
+    let m = wide(msg);
+    unsafe {
+        MessageBoxW(None, PCWSTR(m.as_ptr()), PCWSTR(t.as_ptr()), MB_YESNO | MB_ICONQUESTION) == IDYES
+    }
+}
+
+pub fn pick_json_dialog(owner: HWND, modal_guard: &mut u32) -> Option<String> {
+    unsafe {
+        let mut filter: Vec<u16> = Vec::new();
+        filter.extend("片段导入模板 (*.json)".encode_utf16());
+        filter.push(0);
+        filter.extend("*.json".encode_utf16());
+        filter.push(0);
+        filter.extend("所有文件 (*.*)".encode_utf16());
+        filter.push(0);
+        filter.extend("*.*".encode_utf16());
+        filter.push(0);
+        filter.push(0);
+        let title = wide("导入片段模板");
         let mut buf = vec![0u16; 32768];
         let mut ofn = OPENFILENAMEW {
             lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,

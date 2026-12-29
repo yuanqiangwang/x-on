@@ -18,6 +18,7 @@
     <a href="#亮点">亮点</a> •
     <a href="#匹配引擎">匹配引擎</a> •
     <a href="#快捷键与交互">快捷键与交互</a> •
+    <a href="#片段库默认关闭">片段库</a> •
     <a href="#快速开始">快速开始</a> •
     <a href="#性能基准">性能基准</a> •
     <a href="#配置">配置</a>
@@ -40,6 +41,7 @@
 - **五类数据源** —— 开始菜单快捷方式、便携应用、系统功能、Store/UWP 应用、PATH 命令，均可独立开关；图标按显示器物理像素精确提取，高 DPI 下 1:1 清晰显示。
 - **原生集成** —— 全局热键可配、单实例二次唤起、失焦自动隐藏、多显示器与不同缩放比例（PerMonitorV2）适配；跟随主题配色的自绘右键菜单、系统托盘菜单、开机自启。
 - **主题、配色与材质** —— 跟随系统深浅色实时切换；内置 5 套配色预设，`/theme` 中上下移动实时预览、回车写盘（保留原配置注释），全部配色令牌可逐项覆盖。主窗口材质可选不透明（默认）或半透明微透（`acrylic`，浓度可调；无背景模糊，不是真毛玻璃），环境不支持时自动回退不透明。
+- **可搜索片段库（默认关闭）** —— 文本片段、账号与密码和应用程序同池搜索，回车把内容粘贴到唤出前的窗口；敏感字段以当前 Windows 用户绑定的 DPAPI 密文落盘，剪贴板排除历史记录并在 30 秒后自动清空；支持窗口内增删改、密码生成器与两阶段改密、JSON 模板导入。开启方式与安全边界见[片段库](#片段库默认关闭)。
 
 ## 匹配引擎
 
@@ -83,6 +85,99 @@
 
 开机自启通过配置项 `autostart` 开关（也可用 `/config` 打开修改，立即生效），写入注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\xon`（值指向当前 `xon.exe --autostart`）。每次启动程序时还会按当前 exe 实际路径自动对账一次该路径（移动或重新编译产物后自启不会指向旧路径）；若你在 Windows 任务管理器的「启动应用」里禁用了 xon，启动对账会保留该禁用状态，只有重新开关配置项才会恢复启用。
 
+## 片段库（默认关闭）
+
+片段库把常用文本、账号与密码收进同一个搜索入口：输入名称、ID/别名、标签、地址或账号即可命中，回车把内容粘贴到唤出前的窗口。默认关闭，需在 `settings.json` 显式打开：
+
+```jsonc
+{ "snippets_enabled": true }   // 默认 false；修改保存后热生效
+```
+
+关闭状态下不读取任何片段文件、不进入搜索池，搜索与唤出行为与没有片段库时完全一致。
+
+数据保存在配置目录的 `snippets.json`（临时文件 + 原子替换写盘，并保留 `.bak` 上一版）。**`snippets.json` 不是加密数据库**：名称、ID/别名、标签、地址、账号、普通片段正文都是明文，只有敏感条目的密码字段（以及待确认改密候选密码）以 DPAPI（当前 Windows 用户绑定）密文保存；库文件拷到其他 Windows 用户或换机后，密文无法解密。
+
+### 使用
+
+- 主搜索池与片段同池；`/snip` 只看片段，`/vault` 只看敏感条目，后面可继续跟搜索词（如 `/vault hosp`）。
+- 无搜索输入时列表默认选中最近使用的片段（有待确认改密的敏感条目优先并带标记），有搜索输入时显示匹配结果。
+- 搜索字段：名称、ID/别名、标签、地址、账号。用户自定 ID/别名可以多个（逗号分隔），ID/别名精确命中优先于拼音与子串；**密码不参与搜索**，也不会出现在列表或表单回填中。
+- 按键：
+
+| 操作 | 动作 |
+| --- | --- |
+| `Enter` | 粘贴到唤出前窗口：敏感条目有账号时贴账号（成对），普通片段贴正文，敏感单值条目贴其唯一值 |
+| `Shift + Enter` | 贴密码：敏感条目有账号时把密码粘贴到目标窗口；敏感单值条目只复制到剪贴板、不自动粘贴；普通片段只复制正文 |
+| `Ctrl + Enter` | 编辑选中片段 |
+| `Ctrl + N` | 新建片段（片段库启用时） |
+| 右键 / 菜单键 | 复制账号、复制密码、复制正文、打开地址（仅 http/https）、编辑、删除（二次确认） |
+
+- 托盘菜单在片段库启用时提供「新建片段」「导入片段模板…」。
+
+### 编辑表单与密码生成
+
+表单内 `↑`/`↓` 移动、`Enter` 进入字段编辑或执行该行、`Esc` 返回；编辑字段时 `Enter` 提交字段、`Esc` 取消；`Ctrl + S` 保存整条。地址只接受 `http`/`https`，否则拒绝保存并提示。敏感条目的密码输入框永远掩码显示，不提供查看明文入口；编辑已有条目时密码留空 = 不修改，输入新值 = 保存时替换。
+
+敏感条目可在表单内生成新密码：长度 6–64（默认 16）、字符集 `U` 大写 / `L` 小写 / `D` 数字 / `S` 符号（默认 `ULDS`）、是否排除易混字符（默认开，排除 `0 O 1 l I`）。生成使用系统 CSPRNG、无偏采样、每类字符至少一个，并避开当前密码与最近 5 次历史密码（历史只存 HMAC-SHA256 指纹，指纹密钥每条库随机生成并以 DPAPI 保护，不存明文历史）。
+
+改密为两阶段：生成新密码后先进入「待确认」并复制到剪贴板，**旧密码保持不变**；在目标系统改密成功后回到 xon 编辑表单点「确认改密成功」，才写入新密码、刷新修改时间并把旧密码指纹记入历史；点「放弃待确认」则丢弃候选密码，旧密码与修改时间不变。待确认密码同样以 DPAPI 密文持久化在 `snippets.json` 中：生成后即使进程退出或系统重启，下次唤出会提示有未完成改密（快捷键 `Ctrl + Enter` 打开该条目处理），可重新复制、确认或放弃，未确认前绝不会覆盖旧密码。
+
+### 导入模板
+
+托盘菜单「导入片段模板…」选择 JSON 文件。格式为 `{ "version": 1, "snippets": [ ... ] }`（也接受顶层数组），每条字段：
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `name` | 是 | 名称（同名视为更新，不同名新增） |
+| `kind` | 否 | `normal`（默认）或 `sensitive` |
+| `id` | 否 | 便捷写法，等价于插入到 `aliases` 首位 |
+| `aliases` | 否 | ID / 别名，字符串数组或逗号分隔字符串 |
+| `tags` | 否 | 标签，字符串数组或逗号分隔字符串 |
+| `account` | 否 | 账号 |
+| `password` | 否 | 敏感条目的密码 |
+| `body` | 否 | 普通片段正文；敏感条目不允许带 `body` |
+| `address` | 否 | 链接，仅允许 `http://` 或 `https://` |
+| `policy` | 否 | 生成策略：`{"length":16,"upper":true,"lower":true,"digits":true,"symbols":true,"excludeAmbiguous":true}` |
+
+示例：
+
+```json
+{
+  "version": 1,
+  "snippets": [
+    {
+      "name": "医院账号",
+      "kind": "sensitive",
+      "id": "HOSP001",
+      "aliases": ["HOSP001", "医院"],
+      "tags": ["医院"],
+      "account": "zhangsan",
+      "password": "change-me",
+      "address": "https://example.com"
+    },
+    {
+      "name": "公司地址",
+      "kind": "normal",
+      "aliases": ["addr"],
+      "tags": ["常用"],
+      "body": "北京市海淀区某路 1 号"
+    }
+  ]
+}
+```
+
+导入前显示「将导入 N 条（新增 X、更新 Y），跳过 Z 条坏数据」确认框：同名条目更新（导入提供 `password` 时替换密码并清除待确认，不提供则保留原密码）、不同名新增；单条不合法（缺名称、未知 `kind`、非 http/https 地址、敏感条目带正文等）会被跳过并计入跳过条数。导入完成后程序不保留导入文件副本，**请手动删除模板文件**。**不要把真实密码交给外部 AI 或在线服务转换模板**——模板中含明文密码，转换过程即泄露；请手工编写或在可信离线环境生成。
+
+### 安全说明
+
+- **落盘**：仅密码相关字段（`passwordEnc`、`pendingEnc`）与历史指纹密钥经 DPAPI 加密（`CryptProtectData`，绑定当前 Windows 用户，不设 `CRYPTPROTECT_LOCAL_MACHINE`，启用 `CRYPTPROTECT_UI_FORBIDDEN`，描述串不含敏感内容）；其余字段明文。不要把 `snippets.json` 当作保险箱，也不建议把它放在云同步目录。
+- **内存与日志**：解密出的明文只存在于专用敏感缓冲区，用毕清零（zeroize）；DPAPI 返回的内存也在 `LocalFree` 前清零；密码不进入搜索索引或明文缓存。日志、trace、错误提示与调试输出都不包含明文（表单密码编辑时 trace 以 `***` 代替）。
+- **剪贴板**：写入时设置 `ExcludeClipboardContentFromMonitorProcessing`、`CanIncludeInClipboardHistory=0`、`CanUploadToCloudClipboard=0`，使 Win+V 剪贴板历史与云同步不收录；同时记录写入后的剪贴板序号，30 秒后序号未变化才清空剪贴板，期间你复制了别的内容则不会误清。
+- **粘贴上屏**：唤出前记录目标窗口 HWND / 进程 / 完整性级别；写入剪贴板后隐藏 xon、恢复目标焦点、确认前台窗口无误再发送 `Ctrl+V`（只记录实际注入的按键事件数用于诊断，不记录内容）。若目标窗口已关闭、焦点无法确认或目标以管理员权限运行（UIPI 限制），不会盲发按键：保留剪贴板并提示你手动按 `Ctrl+V`。
+- **地址**：只允许 `http` / `https` 链接，拒绝 `file:`、`javascript:` 等其他协议与任意 shell 执行。
+- **降级**：单条记录损坏只跳过该条并在启动时提示；DPAPI 解密失败（例如库文件被拷到另一个 Windows 用户下）时敏感条目不可用并提示，普通片段照常可用。
+- **解锁**：跟随 Windows 登录态与当前用户 DPAPI，不设主密码、不接入 Windows Hello。
+
 ## 快速开始
 
 仅需 **Rust stable 工具链（MSVC 目标）** 与 Visual Studio Build Tools（含 Windows 10/11 SDK），**不需要 Node.js / pnpm**。`build.rs` 会自动把应用图标与 Common Controls v6 / PerMonitorV2 manifest 嵌入 exe。
@@ -95,7 +190,7 @@ cargo build --release    # 发布构建，生成单文件 target/release/xon.exe
 cargo run --release      # 编译并直接运行（默认读取 %APPDATA%\com.xon.launcher\）
 ```
 
-首次运行会自动在 `%APPDATA%\com.xon.launcher\` 生成 `settings.json`。该目录下的 `settings.json`、`apps.json`、`usage.json`、`icon-cache.json` 磁盘格式保持原有规范，历史版本数据可直接沿用。
+首次运行会自动在 `%APPDATA%\com.xon.launcher\` 生成 `settings.json`。该目录下的 `settings.json`、`apps.json`、`usage.json`、`icon-cache.json` 磁盘格式保持原有规范，历史版本数据可直接沿用。启用片段库后同目录会生成 `snippets.json`（及其 `.bak` 备份），仅在 `snippets_enabled` 为 `true` 时读取或写入。
 
 ### 单元测试
 
@@ -137,8 +232,8 @@ pwsh -File benchmarks/bench.ps1 -ExePath target/release/xon.exe -HotkeyKey F12
 
 ## 项目结构
 
-- `src-native/` —— Win32 程序入口与窗口过程（`main.rs`）、预乘 alpha DIB 渲染器（`render.rs`，整帧经 `UpdateLayeredWindow` 上屏，文字经 `text.rs` 的 DirectWrite 位图目标绘制）、窗口材质与环境回退检测（`material.rs`）、单行文本编辑缓冲（`edit.rs`）、自绘右键菜单（`menu.rs`）、系统托盘与原生菜单（`tray.rs`）、彩色 emoji 预渲染位图（`emoji_assets.rs`）。窗口与材质决策见 [ADR 0003](docs/adr/0003-native-window-and-material.md)。
-- `core/` —— 独立的 `xon-core` 库 crate：拼音匹配与评分、frecency、五源索引构建、配置读写（保留注释）、配色令牌与 `/` 指令解析、图标提取与缓存，不依赖窗口壳。
+- `src-native/` —— Win32 程序入口与窗口过程（`main.rs`）、预乘 alpha DIB 渲染器（`render.rs`，整帧经 `UpdateLayeredWindow` 上屏，文字经 `text.rs` 的 DirectWrite 位图目标绘制）、窗口材质与环境回退检测（`material.rs`）、单行文本编辑缓冲（`edit.rs`）、自绘右键菜单（`menu.rs`）、系统托盘与原生菜单（`tray.rs`）、彩色 emoji 预渲染位图（`emoji_assets.rs`）；片段库原生侧：DPAPI 密封（`dpapi.rs`）、剪贴板排除标记/定时清空与粘贴上屏（`clipboard.rs`）、编辑表单状态（`snipform.rs`）。窗口与材质决策见 [ADR 0003](docs/adr/0003-native-window-and-material.md)。
+- `core/` —— 独立的 `xon-core` 库 crate：拼音匹配与评分、frecency、五源索引构建、配置读写（保留注释）、配色令牌与 `/` 指令解析、图标提取与缓存，不依赖窗口壳；片段库纯逻辑在 `snippets/`（模型与校验、短密码学原语、无偏密码生成器、JSON 存储与分段容错、搜索评分、导入解析与合并），不依赖 Win32。
 - `assets/` —— 应用图标（`icon.ico`）与嵌入的 Windows manifest（`xon.manifest`）。
 - `benchmarks/` —— 黑盒基准脚本（`bench.ps1`）与最新测试结果（`results/latest.md`）。
 - `tools/` —— 可选的开发辅助脚本（如拼音字典生成器 `gen_pinyin_dict.mjs`；字典已预生成到 `core/src/pinyin_dict.bin`，日常构建不需要 Node）。
@@ -147,7 +242,7 @@ pwsh -File benchmarks/bench.ps1 -ExePath target/release/xon.exe -HotkeyKey F12
 
 配置文件位于 `%APPDATA%\com.xon.launcher\settings.json`（支持 JSONC 注释）：
 
-- `font`、`resultRows`、`sources`、`theme`、`material`、`acrylic_opacity`、`colors`、`autostart` 修改保存后**即时热生效**（`sources` 变化自动后台重建索引）。
+- `font`、`resultRows`、`sources`、`theme`、`material`、`acrylic_opacity`、`colors`、`autostart`、`snippets_enabled` 修改保存后**即时热生效**（`sources` 变化自动后台重建索引）。
 - `accelerator` 修改后需**重启生效**。
 
 ```jsonc
@@ -169,7 +264,8 @@ pwsh -File benchmarks/bench.ps1 -ExePath target/release/xon.exe -HotkeyKey F12
   // "acrylic_opacity": 0.95,  // 可选，0.60–0.95；缺省自动（深色 0.80 / 浅色 0.85），非法值回退自动并保留原值
   "colors": {                  // 配色令牌覆盖，留空按主题预设取值
     "accent": "#ff7a45"
-  }
+  },
+  "snippets_enabled": false    // 片段库（默认关闭；开启后同目录使用 snippets.json，详见「片段库」章节）
 }
 ```
 

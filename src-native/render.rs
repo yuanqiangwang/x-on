@@ -69,6 +69,8 @@ pub struct Renderer {
     mask_buf: PremulBuf,
     overlay_target: Option<IDWriteBitmapRenderTarget>,
     bitmaps: HashMap<String, (HBITMAP, i32, i32)>,
+    input_masked: bool,
+    placeholder: String,
 }
 
 impl Drop for Renderer {
@@ -370,8 +372,18 @@ impl Renderer {
                 mask_buf: PremulBuf::new(),
                 overlay_target: None,
                 bitmaps: HashMap::new(),
+                input_masked: false,
+                placeholder: "想到什么了？".to_string(),
             })
         }
+    }
+
+    pub fn set_input_masked(&mut self, masked: bool) {
+        self.input_masked = masked;
+    }
+
+    pub fn set_placeholder(&mut self, placeholder: &str) {
+        self.placeholder = placeholder.to_string();
     }
 
     pub fn set_dpi(&mut self, dpi: f32) {
@@ -770,39 +782,60 @@ impl Renderer {
 
     fn draw_footer(&self, target: &IDWriteBitmapRenderTarget, f: &FooterView, rows_count: usize) {
         let mut groups: Vec<Vec<(&str, bool)>> = Vec::new();
-        if !f.show_list {
-            groups.push(vec![("↓", true), (" 常用", false)]);
-            groups.push(vec![("/", true), (" 指令", false)]);
-        } else if !f.no_hits {
-            groups.push(vec![("↑↓", true), (" 选择", false)]);
-            if f.acrylic_adjust {
-                groups.push(vec![("←→", true), (" 浓度", false)]);
+        if f.form_mode {
+            if f.form_editing {
+                groups.push(vec![("↵", true), (" 确定", false)]);
+                groups.push(vec![("Esc", true), (" 取消编辑", false)]);
+            } else {
+                groups.push(vec![("↑↓", true), (" 选择", false)]);
+                groups.push(vec![("↵", true), (" 编辑/执行", false)]);
+                groups.push(vec![("Ctrl+S", true), (" 保存", false)]);
+                groups.push(vec![("Esc", true), (" 返回", false)]);
             }
-            if f.has_valid_selection {
-                let verb = if f.in_slash {
-                    if f.active_cmd { " 应用" } else { " 确认" }
-                } else {
-                    " 启动"
-                };
-                groups.push(vec![("↵", true), (verb, false)]);
-            }
-            if !f.in_slash {
-                groups.push(vec![
-                    ("Ctrl+↵", true),
-                    (" 管理员 · ", false),
-                    ("Alt+序号", true),
-                    (" 速启", false),
-                ]);
-            }
-        }
-        let esc_label = if f.active_cmd {
-            " 返回"
-        } else if f.browsing || f.in_slash {
-            " 收起"
         } else {
-            " 隐藏"
-        };
-        groups.push(vec![("Esc", true), (esc_label, false)]);
+            if !f.show_list {
+                groups.push(vec![("↓", true), (" 常用", false)]);
+                groups.push(vec![("/", true), (" 指令", false)]);
+            } else if !f.no_hits {
+                groups.push(vec![("↑↓", true), (" 选择", false)]);
+                if f.acrylic_adjust {
+                    groups.push(vec![("←→", true), (" 浓度", false)]);
+                }
+                if f.has_valid_selection {
+                    if f.snippet_selected {
+                        groups.push(vec![("↵", true), (" 粘贴", false)]);
+                        groups.push(vec![("Shift+↵", true), (" 密码/复制", false)]);
+                    } else {
+                        let verb = if f.in_slash {
+                            if f.active_cmd { " 应用" } else { " 确认" }
+                        } else {
+                            " 启动"
+                        };
+                        groups.push(vec![("↵", true), (verb, false)]);
+                    }
+                }
+                if !f.in_slash {
+                    if f.snippet_selected {
+                        groups.push(vec![("Ctrl+↵", true), (" 编辑", false)]);
+                    } else {
+                        groups.push(vec![
+                            ("Ctrl+↵", true),
+                            (" 管理员 · ", false),
+                            ("Alt+序号", true),
+                            (" 速启", false),
+                        ]);
+                    }
+                }
+            }
+            let esc_label = if f.active_cmd {
+                " 返回"
+            } else if f.browsing || f.in_slash {
+                " 收起"
+            } else {
+                " 隐藏"
+            };
+            groups.push(vec![("Esc", true), (esc_label, false)]);
+        }
 
         let mut prepared: Vec<Vec<(String, bool, f32)>> = Vec::new();
         let mut total_w = 0.0f32;
@@ -1115,11 +1148,47 @@ impl Renderer {
             let _ = SetStretchBltMode(mdc, HALFTONE);
 
             // Input selection + text/placeholder + underline + caret, clipped horizontally.
-            let (rendered, range, visual_caret) = edit.rendered();
-            let rendered_text = String::from_utf16_lossy(&rendered);
+            let (rendered, raw_range, visual_caret) = edit.rendered();
+            let raw_text = String::from_utf16_lossy(&rendered);
+            let raw_len = rendered.len();
+            let raw_caret = visual_caret.min(raw_len);
+            // Map raw UTF-16 offsets to masked display offsets so password
+            // fields never render plaintext characters.
+            let (rendered_text, rendered_len, caret_pos, range, sel_map): (
+                String,
+                usize,
+                usize,
+                Option<(usize, usize)>,
+                Option<(usize, usize)>,
+            ) = if self.input_masked {
+                let mut map = Vec::with_capacity(raw_len + 1);
+                let mut chars = 0usize;
+                for ch in raw_text.chars() {
+                    for _ in 0..ch.len_utf16() {
+                        map.push(chars);
+                    }
+                    chars += 1;
+                }
+                map.push(chars);
+                let masked = "•".repeat(chars);
+                let m = |i: usize| map.get(i.min(raw_len)).copied().unwrap_or(chars);
+                (
+                    masked,
+                    chars,
+                    m(raw_caret),
+                    raw_range.map(|(s, l)| (m(s), m(s + l) - m(s))),
+                    edit.selection().map(|(a, b)| (m(a.min(raw_len)), m(b.min(raw_len)))),
+                )
+            } else {
+                (
+                    raw_text,
+                    raw_len,
+                    raw_caret,
+                    raw_range,
+                    edit.selection().filter(|_| raw_len > 0).map(|(a, b)| (a.min(raw_len), b.min(raw_len))),
+                )
+            };
             let widths = self.text.prefix_widths(FontId::Input, &rendered_text);
-            let rendered_len = rendered.len();
-            let caret_pos = visual_caret.min(rendered_len);
             let caret_rel_x = widths.get(caret_pos).copied().unwrap_or(0.0);
             let view_w = INPUT_RIGHT - INPUT_X;
             if caret_rel_x - self.scroll_x < 6.0 {
@@ -1130,7 +1199,7 @@ impl Renderer {
             self.scroll_x = self.scroll_x.clamp(0.0, (widths[rendered_len] - view_w).max(0.0));
             let origin_x = INPUT_X - self.scroll_x;
 
-            if let Some((a, b)) = edit.selection().filter(|_| rendered_len > 0) {
+            if let Some((a, b)) = sel_map.filter(|_| rendered_len > 0) {
                 let a = a.min(rendered_len);
                 let b = b.min(rendered_len);
                 let left = (origin_x + widths[a]).clamp(INPUT_X - 3.0, INPUT_RIGHT + 3.0);
@@ -1153,13 +1222,14 @@ impl Renderer {
             }
 
             if rendered_len == 0 {
+                let placeholder = self.placeholder.clone();
                 self.draw_text_layered(
                     &target,
                     mdc,
                     pw,
                     ph,
                     FontId::Input,
-                    "想到什么了？",
+                    &placeholder,
                     self.colors.muted,
                     D2D_RECT_F { left: INPUT_X, top: 12.0, right: INPUT_RIGHT, bottom: 44.0 },
                     HAlign::Left,

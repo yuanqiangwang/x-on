@@ -1,10 +1,13 @@
 #![windows_subsystem = "windows"]
 
+mod clipboard;
+mod dpapi;
 mod edit;
 mod emoji_assets;
 mod material;
 mod menu;
 mod render;
+mod snipform;
 mod text;
 mod tray;
 
@@ -58,7 +61,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
     MOD_SHIFT, MOD_WIN, RegisterHotKey, UnregisterHotKey, VK_0, VK_9, VK_A, VK_BACK, VK_C, VK_CONTROL,
     VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_MENU, VK_NUMPAD0,
-    VK_NUMPAD9, VK_Q, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP, VK_V, VK_X,
+    VK_N, VK_NUMPAD9, VK_Q, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_SPACE, VK_UP, VK_V, VK_X,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateCaret, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
@@ -80,7 +83,11 @@ use edit::EditBuffer;
 use xon_core::config::{MaterialPref, ACRYLIC_OPACITY_MAX, ACRYLIC_OPACITY_MIN, ACRYLIC_OPACITY_STEP};
 use xon_core::layout::{self, logical_height, CHROME_H, INPUT_RIGHT, INPUT_X};
 use xon_core::slash::CommandAction;
-use xon_core::view::{derive_view, ViewAction as RowAction, ViewParams, ViewState};
+use xon_core::snippets::generator::zeroize_string;
+use xon_core::snippets::model::{is_allowed_address, SnippetKind};
+use xon_core::snippets::{Book, JsonSnippetStorage, PlainSecret, Snippet};
+use xon_core::view::{derive_view, SnippetContext, ViewAction as RowAction, ViewParams, ViewState};
+use snipform::{FormField, FormState};
 use render::Renderer;
 use tray::{MenuItem, Tray};
 
@@ -104,6 +111,8 @@ const MAX_ICON_TRIES: u32 = 3;
 const TIMER_SHOW: usize = 11;
 const TIMER_SEL: usize = 12;
 const TIMER_ICON: usize = 13;
+const TIMER_CLIP_CLEAR: usize = 14;
+const DEFAULT_CLIP_CLEAR_MS: u32 = 30_000;
 const ICON_ANIM_MS: f32 = 120.0;
 const SHOW_ANIM_MS: f32 = 100.0;
 const SHOW_RISE_DIP: f32 = 4.0;
@@ -287,6 +296,14 @@ struct App {
     sel_anim: Option<SelAnim>,
     last_cursor: Option<(i32, i32)>,
     icon_fade: HashMap<String, Instant>,
+
+    // Snippet library (loaded only when settings.json enables snippets_enabled).
+    snippet_book: Option<Book>,
+    form: Option<FormState>,
+    form_return_query: String,
+    paste_target: Option<clipboard::PasteTarget>,
+    clip_seq: Option<u32>,
+    pending_balloon_shown: bool,
 }
 
 impl App {
@@ -354,6 +371,1001 @@ impl App {
             sel_anim: None,
             last_cursor: None,
             icon_fade: HashMap::new(),
+            snippet_book: None,
+            form: None,
+            form_return_query: String::new(),
+            paste_target: None,
+            clip_seq: None,
+            pending_balloon_shown: false,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Snippet library (zero path when snippets_enabled = false)
+    // ------------------------------------------------------------------
+
+    fn init_snippets(&mut self) {
+        if self.snippet_book.is_some() {
+            return;
+        }
+        let storage = JsonSnippetStorage::new(&self.dir);
+        let sealer = dpapi::DpapiSealer;
+        let (book, report) = Book::load(&storage, &sealer);
+        let entries = book.entries.len();
+        let pending = book.pending_count();
+        let errors = report.errors.len();
+        let key_err = report.key_error.is_some() as u8;
+        let fatal = report.fatal.is_some() as u8;
+        self.trace(
+            "snippet_load",
+            &format!(
+                "enabled=1 entries={entries} skipped={} errors={errors} fatal={fatal} key_error={key_err} pending={pending}",
+                report.skipped
+            ),
+        );
+        if let Some(err) = report.errors.first() {
+            self.trace("snippet_load_skipped", &format!("count={errors} first={}", err.replace('"', "'")));
+        }
+        if let Some(err) = report.key_error.as_ref().or(report.fatal.as_ref()) {
+            self.trace("snippet_load_warn", &err.replace('"', "'"));
+        }
+        self.snippet_book = Some(book);
+    }
+
+    fn disable_snippets(&mut self) {
+        if self.form.take().is_some() {
+            self.edit.reset();
+        }
+        self.snippet_book = None;
+        self.paste_target = None;
+    }
+
+    fn ensure_snippet_key(book: &mut Book) -> Result<(), String> {
+        if book.has_history_key() {
+            return Ok(());
+        }
+        let key = dpapi::random_key_32()?;
+        let sealer = dpapi::DpapiSealer;
+        let mut once = Some(key);
+        book.ensure_history_key(&sealer, &mut || once.take().unwrap_or([0u8; 32]))
+    }
+
+    fn clip_clear_ms() -> u32 {
+        if std::env::var_os("XON_TEST_HOOKS").is_some() {
+            if let Ok(v) = std::env::var("XON_CLIP_CLEAR_MS") {
+                if let Ok(ms) = v.parse::<u32>() {
+                    if ms >= 50 {
+                        return ms;
+                    }
+                }
+            }
+        }
+        DEFAULT_CLIP_CLEAR_MS
+    }
+
+    fn notify_user(&self, title: &str, msg: &str) {
+        self.trace("notify", &format!("title={} msg={}", title.replace('"', "'"), msg.replace('"', "'")));
+        if self.last_hwnd != 0 {
+            tray::show_balloon(HWND(self.last_hwnd as *mut c_void), title, msg);
+        }
+    }
+
+    fn write_snippet_clipboard(&mut self, hwnd: HWND, text: &str) -> Result<u32, String> {
+        let seq = clipboard::write_snippet_text(hwnd, text)?;
+        self.clip_seq = Some(seq);
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_CLIP_CLEAR);
+            SetTimer(Some(hwnd), TIMER_CLIP_CLEAR, Self::clip_clear_ms(), None);
+        }
+        Ok(seq)
+    }
+
+    fn snippet_secret(&self, id: &str, pending: bool) -> Result<PlainSecret, String> {
+        let book = self.snippet_book.as_ref().ok_or_else(|| "片段库未启用".to_string())?;
+        let sealer = dpapi::DpapiSealer;
+        if pending {
+            book.decrypt_pending(id, &sealer)
+        } else {
+            book.decrypt_password(id, &sealer)
+        }
+    }
+
+    fn record_snippet_use(&mut self, id: &str) {
+        let dir = self.dir.clone();
+        let err = {
+            let Some(book) = self.snippet_book.as_mut() else { return };
+            book.record_use(id, xon_core::usage::now_ms());
+            book.save(&JsonSnippetStorage::new(&dir)).err()
+        };
+        if let Some(e) = err {
+            self.trace("snippet_save_err", &e.replace('"', "'"));
+        }
+    }
+
+    /// Write value to clipboard with exclusion flags; optionally paste into the
+    /// previously captured foreground window. Returns true when clipboard write
+    /// succeeded (even if paste degraded to manual Ctrl+V).
+    fn deliver_snippet_value(
+        &mut self,
+        hwnd: HWND,
+        text: &str,
+        input_mode: bool,
+        hide_after_copy: bool,
+        diag: &str,
+    ) -> bool {
+        if let Err(e) = self.write_snippet_clipboard(hwnd, text) {
+            self.trace("snippet_clip_err", &e.replace('"', "'"));
+            self.notify_user("xon", &format!("写入剪贴板失败：{e}"));
+            return false;
+        }
+        if !input_mode {
+            self.trace("snippet_copy", &format!("kind={diag}"));
+            if hide_after_copy {
+                self.hide(hwnd);
+            }
+            return true;
+        }
+        let target = self.paste_target.take();
+        self.hide(hwnd);
+        match target {
+            Some(t) => match clipboard::send_ctrl_v(t) {
+                Ok(sent) => {
+                    self.trace("snippet_paste", &format!("kind={diag} target_pid={} sent={sent}", t.pid));
+                    true
+                }
+                Err(e) => {
+                    self.trace("snippet_paste_fallback", &format!("kind={diag} reason={}", e.replace('"', "'")));
+                    tray::show_balloon(
+                        hwnd,
+                        "xon",
+                        &format!("已复制到剪贴板，{}。请手动 Ctrl+V", e),
+                    );
+                    true
+                }
+            },
+            None => {
+                self.trace("snippet_paste_fallback", &format!("kind={diag} reason=no_target"));
+                tray::show_balloon(hwnd, "xon", "已复制到剪贴板，未找到目标窗口，请手动 Ctrl+V");
+                true
+            }
+        }
+    }
+
+    fn snippet_default_action(&mut self, hwnd: HWND, id: &str) {
+        let Some(s) = self.snippet_book.as_ref().and_then(|b| b.find(id)).cloned() else {
+            return;
+        };
+        if s.is_sensitive() {
+            if !s.account.trim().is_empty() {
+                let acct = s.account.clone();
+                if self.deliver_snippet_value(hwnd, &acct, true, false, "account") {
+                    self.record_snippet_use(id);
+                }
+            } else {
+                match self.snippet_secret(id, false) {
+                    Ok(sec) => {
+                        let ok = match sec.as_str() {
+                            Ok(t) => self.deliver_snippet_value(hwnd, t, true, false, "secret_value"),
+                            Err(e) => {
+                                self.notify_user("xon", &e);
+                                false
+                            }
+                        };
+                        if ok {
+                            self.record_snippet_use(id);
+                        }
+                    }
+                    Err(e) => self.notify_user("xon", &format!("敏感条目不可用：{e}")),
+                }
+            }
+        } else {
+            let text = if !s.body.is_empty() { s.body.clone() } else { s.account.clone() };
+            if text.is_empty() {
+                self.notify_user("xon", "片段为空");
+                return;
+            }
+            if self.deliver_snippet_value(hwnd, &text, true, false, "body") {
+                self.record_snippet_use(id);
+            }
+        }
+    }
+
+    fn snippet_shift_action(&mut self, hwnd: HWND, id: &str) {
+        let Some(s) = self.snippet_book.as_ref().and_then(|b| b.find(id)).cloned() else {
+            return;
+        };
+        if s.is_sensitive() {
+            match self.snippet_secret(id, false) {
+                Ok(sec) => {
+                    // Paired entry (account present): write password into target.
+                    // Single-value entry: copy to clipboard only (never blind-paste).
+                    let input_mode = !s.account.trim().is_empty();
+                    let ok = match sec.as_str() {
+                        Ok(t) => self.deliver_snippet_value(hwnd, t, input_mode, true, "password"),
+                        Err(e) => {
+                            self.notify_user("xon", &e);
+                            false
+                        }
+                    };
+                    if ok {
+                        self.record_snippet_use(id);
+                    }
+                }
+                Err(e) => self.notify_user("xon", &format!("敏感条目不可用：{e}")),
+            }
+        } else {
+            let text = if !s.body.is_empty() { s.body.clone() } else { s.account.clone() };
+            if text.is_empty() {
+                self.notify_user("xon", "片段为空");
+                return;
+            }
+            if self.deliver_snippet_value(hwnd, &text, false, true, "copy_body") {
+                self.record_snippet_use(id);
+            }
+        }
+    }
+
+    fn snippet_copy_account(&mut self, hwnd: HWND, id: &str) {
+        let Some(s) = self.snippet_book.as_ref().and_then(|b| b.find(id)).cloned() else { return };
+        let text = s.account.clone();
+        if text.trim().is_empty() {
+            self.notify_user("xon", "该片段没有账号");
+            return;
+        }
+        if self.deliver_snippet_value(hwnd, &text, false, false, "copy_account") {
+            self.record_snippet_use(id);
+        }
+    }
+
+    fn snippet_copy_password(&mut self, hwnd: HWND, id: &str) {
+        match self.snippet_secret(id, false) {
+            Ok(sec) => {
+                let ok = match sec.as_str() {
+                    Ok(t) => self.deliver_snippet_value(hwnd, t, false, false, "copy_password"),
+                    Err(e) => {
+                        self.notify_user("xon", &e);
+                        false
+                    }
+                };
+                if ok {
+                    self.record_snippet_use(id);
+                }
+            }
+            Err(e) => self.notify_user("xon", &format!("敏感条目不可用：{e}")),
+        }
+    }
+
+    fn snippet_copy_body(&mut self, hwnd: HWND, id: &str) {
+        let Some(s) = self.snippet_book.as_ref().and_then(|b| b.find(id)).cloned() else { return };
+        let text = if !s.body.is_empty() { s.body.clone() } else { s.account.clone() };
+        if text.is_empty() {
+            self.notify_user("xon", "片段为空");
+            return;
+        }
+        if self.deliver_snippet_value(hwnd, &text, false, false, "copy_body") {
+            self.record_snippet_use(id);
+        }
+    }
+
+    fn snippet_open_address(&mut self, hwnd: HWND, id: &str) {
+        let Some(addr) = self
+            .snippet_book
+            .as_ref()
+            .and_then(|b| b.find(id))
+            .map(|s| s.address.trim().to_string())
+        else {
+            return;
+        };
+        if !is_allowed_address(&addr) {
+            self.trace("snippet_open_addr_blocked", "reason=whitelist");
+            self.notify_user("xon", "地址不在白名单（仅支持 http/https）");
+            return;
+        }
+        match tray::open_path(&addr) {
+            Ok(()) => self.trace("snippet_open_addr", "opened=1"),
+            Err(e) => {
+                self.trace("snippet_open_addr_err", &e.replace('"', "'"));
+                self.notify_user("xon", &format!("打开地址失败：{e}"));
+            }
+        }
+        let _ = hwnd;
+    }
+
+    fn snippet_delete(&mut self, hwnd: HWND, id: &str) {
+        if !tray::confirm_yes_no("删除片段", "确定删除该片段？此操作不可恢复。") {
+            return;
+        }
+        let dir = self.dir.clone();
+        let (removed, err) = {
+            let Some(book) = self.snippet_book.as_mut() else { return };
+            let removed = book.delete(id);
+            let err = book.save(&JsonSnippetStorage::new(&dir)).err();
+            (removed, err)
+        };
+        if let Some(e) = err {
+            self.notify_user("xon", &format!("保存失败：{e}"));
+        }
+        if self.form.as_ref().and_then(|f| f.id.as_deref()) == Some(id) {
+            self.form = None;
+        }
+        self.trace("snippet_delete", &format!("removed={}", removed as u8));
+        self.recompute(hwnd);
+    }
+
+    fn selected_row_action(&self) -> Option<RowAction> {
+        if self.selected < 0 {
+            return None;
+        }
+        self.view.rows.get(self.selected as usize).map(|r| r.action.clone())
+    }
+
+    // ------------------------- editor form ----------------------------
+
+    fn refresh_form_view(&mut self, hwnd: HWND) {
+        let Some(form0) = self.form.as_mut() else { return };
+        let display_rows = form0.rows();
+        if form0.active >= display_rows.len() {
+            form0.active = display_rows.len().saturating_sub(1);
+        }
+        let active = form0.active;
+        let editing = form0.editing;
+        let status = form0.status.clone();
+        let id = form0.id.clone();
+        let name = form0.name.trim().to_string();
+        let mut rows: Vec<xon_core::view::ViewRow> = Vec::with_capacity(display_rows.len() + 1);
+        for (i, fr) in display_rows.iter().enumerate() {
+            rows.push(xon_core::view::ViewRow {
+                idx: i,
+                name: fr.label.clone(),
+                sub: Some(fr.value.clone()),
+                sub_current: false,
+                selected: i == active,
+                hover: false,
+                avatar: Some(xon_core::view::AvatarSpec::Emoji(fr.emoji.to_string())),
+                is_note: false,
+                action: RowAction::None,
+            });
+        }
+        let count = display_rows.len();
+        if let Some(st) = status.filter(|s| !s.is_empty()) {
+            rows.push(xon_core::view::ViewRow {
+                idx: 0,
+                name: st,
+                sub: None,
+                sub_current: false,
+                selected: false,
+                hover: false,
+                avatar: None,
+                is_note: true,
+                action: RowAction::None,
+            });
+        }
+        if !editing {
+            let header = match (&id, name.as_str()) {
+                (Some(_), "") => "片段编辑 · 未命名".to_string(),
+                (Some(_), n) => format!("片段编辑 · {n}"),
+                (None, _) => "新建片段".to_string(),
+            };
+            self.edit.reset();
+            self.edit.insert_str(&header);
+        }
+        let target_height = logical_height(true, rows.len());
+        self.view = ViewState {
+            rows,
+            row_count: count,
+            show_list: true,
+            no_hits: false,
+            filtered: Vec::new(),
+            selected: active as i32,
+            active_cmd: None,
+            footer: xon_core::view::FooterView {
+                show_list: true,
+                no_hits: false,
+                in_slash: false,
+                active_cmd: false,
+                has_valid_selection: count > 0,
+                browsing: false,
+                acrylic_adjust: false,
+                snippet_selected: false,
+                form_mode: true,
+                form_editing: editing,
+            },
+            target_height,
+            preview_target: None,
+            empty_note: None,
+        };
+        self.selected = active as i32;
+        if (target_height - self.logical_h).abs() > 0.01 {
+            self.logical_h = target_height;
+            self.resize_window(hwnd);
+            if let Some(r) = self.renderer.as_mut() {
+                r.scroll_x = 0.0;
+            }
+        }
+        self.draw(hwnd);
+    }
+
+    fn set_form_status(&mut self, msg: &str) {
+        if let Some(f) = self.form.as_mut() {
+            f.status = Some(msg.to_string());
+        }
+    }
+
+    fn open_form_for_edit(&mut self, hwnd: HWND, id: &str) {
+        if self.snippet_book.is_none() {
+            self.notify_user("xon", "片段库未启用");
+            return;
+        }
+        let Some(s) = self.snippet_book.as_ref().and_then(|b| b.find(id)).cloned() else {
+            self.notify_user("xon", "片段不存在");
+            return;
+        };
+        self.form_return_query = self.query_string();
+        self.form = Some(FormState::from_snippet(&s));
+        self.edit.reset();
+        self.trace("snippet_form_open", "mode=edit");
+        self.refresh_form_view(hwnd);
+    }
+
+    fn open_form_new(&mut self, hwnd: HWND) {
+        if self.snippet_book.is_none() {
+            self.notify_user("xon", "片段库未启用");
+            return;
+        }
+        self.form_return_query = self.query_string();
+        self.form = Some(FormState::new(SnippetKind::Normal));
+        self.edit.reset();
+        self.trace("snippet_form_open", "mode=new");
+        self.refresh_form_view(hwnd);
+    }
+
+    fn close_form(&mut self, hwnd: HWND) {
+        if self.form.is_none() {
+            return;
+        }
+        self.form = None;
+        let q = std::mem::take(&mut self.form_return_query);
+        self.edit.reset();
+        self.selected = 0;
+        self.browsing = false;
+        if !q.is_empty() {
+            self.edit.insert_str(&q);
+        }
+        self.trace("snippet_form_close", "");
+        self.recompute(hwnd);
+    }
+
+    fn begin_form_edit(&mut self, hwnd: HWND, field: FormField) {
+        let Some(form) = self.form.as_mut() else { return };
+        form.editing = true;
+        form.editing_field = Some(field);
+        let text = form.field_text(field);
+        self.edit.reset();
+        if field != FormField::Password {
+            self.edit.insert_str(&text);
+        }
+        if field == FormField::Password {
+            self.trace("snippet_form_edit", "field=password redacted=1");
+        } else {
+            self.trace("snippet_form_edit", "field=text");
+        }
+        self.refresh_form_view(hwnd);
+    }
+
+    fn commit_form_edit(&mut self, hwnd: HWND) {
+        let Some(field) = self.form.as_ref().and_then(|f| f.editing_field) else { return };
+        let text = self.query_string();
+        self.edit.reset();
+        if let Some(f) = self.form.as_mut() {
+            f.apply_field_text(field, text);
+            f.editing = false;
+            f.editing_field = None;
+        }
+        self.trace("snippet_form_commit", &format!("field={field:?}"));
+        self.refresh_form_view(hwnd);
+    }
+
+    fn cancel_form_edit(&mut self, hwnd: HWND) {
+        self.edit.reset();
+        if let Some(f) = self.form.as_mut() {
+            f.editing = false;
+            f.editing_field = None;
+        }
+        self.trace("snippet_form_cancel_edit", "");
+        self.refresh_form_view(hwnd);
+    }
+
+    unsafe fn handle_form_key(&mut self, hwnd: HWND, vk: u32, ctrl: bool, shift: bool) -> LRESULT {
+        let editing = self.form.as_ref().is_some_and(|f| f.editing);
+        if editing {
+            if vk == VK_RETURN.0 as u32 {
+                self.commit_form_edit(hwnd);
+                return LRESULT(0);
+            }
+            if vk == VK_ESCAPE.0 as u32 {
+                self.cancel_form_edit(hwnd);
+                return LRESULT(0);
+            }
+            if ctrl {
+                match vk {
+                    x if x == VK_A.0 as u32 => {
+                        self.edit.select_all();
+                        self.draw(hwnd);
+                    }
+                    x if x == VK_V.0 as u32 => {
+                        if let Some(text) = read_clipboard(hwnd) {
+                            self.edit.insert_str(&text);
+                            self.draw(hwnd);
+                        }
+                    }
+                    x if x == VK_C.0 as u32 => {
+                        let s = self.edit.selected_string();
+                        let is_pw = self.form.as_ref().and_then(|f| f.editing_field) == Some(FormField::Password);
+                        if !s.is_empty() && !is_pw {
+                            let _ = self.write_snippet_clipboard(hwnd, &s);
+                            self.draw(hwnd);
+                        }
+                    }
+                    _ => {}
+                }
+                return LRESULT(0);
+            }
+            match vk {
+                x if x == VK_BACK.0 as u32 => { self.edit.backspace(); self.draw(hwnd); }
+                x if x == VK_DELETE.0 as u32 => { self.edit.delete_forward(); self.draw(hwnd); }
+                x if x == VK_LEFT.0 as u32 => { self.edit.move_left(shift); self.draw(hwnd); }
+                x if x == VK_RIGHT.0 as u32 => { self.edit.move_right(shift); self.draw(hwnd); }
+                x if x == VK_HOME.0 as u32 => { self.edit.move_home(shift); self.draw(hwnd); }
+                x if x == VK_END.0 as u32 => { self.edit.move_end(shift); self.draw(hwnd); }
+                _ => {}
+            }
+            return LRESULT(0);
+        }
+        if ctrl && vk == VK_S.0 as u32 {
+            self.save_form_impl(hwnd, true, false, true);
+            return LRESULT(0);
+        }
+        match vk {
+            x if x == VK_UP.0 as u32 => {
+                let n = self.form.as_ref().map(|f| f.rows().len()).unwrap_or(0);
+                if n > 0 {
+                    let a = self.form.as_ref().unwrap().active.min(n - 1);
+                    self.form.as_mut().unwrap().active = (a + n - 1) % n;
+                    self.refresh_form_view(hwnd);
+                }
+            }
+            x if x == VK_DOWN.0 as u32 => {
+                let n = self.form.as_ref().map(|f| f.rows().len()).unwrap_or(0);
+                if n > 0 {
+                    let a = self.form.as_ref().unwrap().active.min(n - 1);
+                    self.form.as_mut().unwrap().active = (a + 1) % n;
+                    self.refresh_form_view(hwnd);
+                }
+            }
+            x if x == VK_RETURN.0 as u32 => {
+                if let Some(field) = self.form.as_ref().and_then(|f| {
+                    let rows = f.rows();
+                    rows.get(f.active.min(rows.len().saturating_sub(1))).map(|r| r.field)
+                }) {
+                    self.activate_form_row(hwnd, field);
+                }
+            }
+            x if x == VK_ESCAPE.0 as u32 => self.close_form(hwnd),
+            _ => {}
+        }
+        LRESULT(0)
+    }
+
+    fn activate_form_row(&mut self, hwnd: HWND, field: FormField) {
+        match field {
+            FormField::Kind => {
+                if let Some(f) = self.form.as_mut() {
+                    f.kind = if f.kind == SnippetKind::Sensitive {
+                        SnippetKind::Normal
+                    } else {
+                        SnippetKind::Sensitive
+                    };
+                    f.status = None;
+                }
+                self.refresh_form_view(hwnd);
+            }
+            FormField::Exclude => {
+                if let Some(f) = self.form.as_mut() {
+                    f.policy.exclude_ambiguous = !f.policy.exclude_ambiguous;
+                    f.status = None;
+                }
+                self.refresh_form_view(hwnd);
+            }
+            FormField::Generate => self.generate_pending(hwnd),
+            FormField::CopyPending => self.copy_pending_password(hwnd),
+            FormField::ConfirmPending => self.confirm_pending_password(hwnd),
+            FormField::CancelPending => self.cancel_pending_password(hwnd),
+            FormField::Save => {
+                self.save_form_impl(hwnd, true, false, true);
+            }
+            FormField::Cancel => self.close_form(hwnd),
+            f if f.editable() => self.begin_form_edit(hwnd, f),
+            _ => {}
+        }
+    }
+
+    fn save_form_impl(&mut self, hwnd: HWND, apply_manual_password: bool, close_after: bool, touch_modified: bool) -> bool {
+        if self.form.is_none() {
+            return false;
+        }
+        let name = self.form.as_ref().unwrap().name.trim().to_string();
+        if name.is_empty() {
+            self.set_form_status("名称不能为空");
+            self.refresh_form_view(hwnd);
+            return false;
+        }
+        let address = self.form.as_ref().unwrap().address.trim().to_string();
+        if !address.is_empty() && !is_allowed_address(&address) {
+            self.set_form_status("地址仅支持 http/https");
+            self.refresh_form_view(hwnd);
+            return false;
+        }
+        if self.snippet_book.is_none() {
+            self.set_form_status("片段库未启用");
+            self.refresh_form_view(hwnd);
+            return false;
+        }
+        let kind = self.form.as_ref().unwrap().kind;
+        let aliases = self.form.as_ref().unwrap().aliases_list();
+        let tags = self.form.as_ref().unwrap().tags_list();
+        let account = self.form.as_ref().unwrap().account.trim().to_string();
+        let body = self.form.as_ref().unwrap().body.clone();
+        let policy = self.form.as_ref().unwrap().policy.normalized();
+        let form_id = self.form.as_ref().unwrap().id.clone();
+        let manual_pw: Option<PlainSecret> = if apply_manual_password
+            && kind == SnippetKind::Sensitive
+            && self.form.as_ref().is_some_and(|f| !f.password_input.is_empty())
+        {
+            let mut tmp = std::mem::take(&mut self.form.as_mut().unwrap().password_input);
+            let sec = PlainSecret::from_str(&tmp);
+            zeroize_string(&mut tmp);
+            Some(sec)
+        } else {
+            None
+        };
+        let now = xon_core::usage::now_ms();
+        let dir = self.dir.clone();
+        let sealer = dpapi::DpapiSealer;
+        let result: Result<String, String> = {
+            let Some(book) = self.snippet_book.as_mut() else { return false };
+            (|| -> Result<String, String> {
+                let id = match &form_id {
+                    Some(id) if book.find(id).is_some() => id.clone(),
+                    _ => {
+                        let s = match kind {
+                            SnippetKind::Sensitive => Snippet::new_sensitive(&name, &account, now),
+                            SnippetKind::Normal => Snippet::new_normal(&name, &body, now),
+                        };
+                        let id = s.id.clone();
+                        book.entries.push(s);
+                        id
+                    }
+                };
+                {
+                    let s = book.find_mut(&id).unwrap();
+                    s.kind = kind;
+                    s.name = name.clone();
+                    s.aliases = aliases.clone();
+                    s.tags = tags.clone();
+                    s.address = address.clone();
+                    s.account = account.clone();
+                    s.policy = policy.clone();
+                    if kind == SnippetKind::Normal {
+                        s.body = body.clone();
+                        s.password_enc = None;
+                        s.pending_enc = None;
+                        s.pending_since = None;
+                        s.history.clear();
+                    } else {
+                        s.body.clear();
+                    }
+                    if touch_modified {
+                        s.modified_at = now;
+                    }
+                }
+                if let Some(sec) = &manual_pw {
+                    if !book.has_history_key() {
+                        let key = dpapi::random_key_32()?;
+                        let mut once = Some(key);
+                        book.ensure_history_key(&sealer, &mut || once.take().unwrap_or([0u8; 32]))?;
+                    }
+                    let mut dummy = || [0u8; 32];
+                    book.set_password(&id, sec, &sealer, now, &mut dummy)?;
+                }
+                book.save(&JsonSnippetStorage::new(&dir))?;
+                Ok(id)
+            })()
+        };
+        match result {
+            Ok(id) => {
+                let pending = self
+                    .snippet_book
+                    .as_ref()
+                    .and_then(|b| b.find(&id))
+                    .is_some_and(|s| s.has_pending());
+                if let Some(f) = self.form.as_mut() {
+                    f.id = Some(id);
+                    f.has_pending = pending;
+                    f.status = Some("已保存".to_string());
+                }
+                self.trace("snippet_save", "ok=1");
+                if close_after {
+                    self.close_form(hwnd);
+                } else {
+                    self.refresh_form_view(hwnd);
+                }
+                true
+            }
+            Err(e) => {
+                if let Some(sec) = manual_pw {
+                    if let Ok(t) = sec.as_str() {
+                        if let Some(f) = self.form.as_mut() {
+                            f.password_input = t.to_string();
+                        }
+                    }
+                }
+                self.trace("snippet_save", &format!("ok=0 err={}", e.replace('"', "'")));
+                self.set_form_status(&format!("保存失败：{e}"));
+                self.refresh_form_view(hwnd);
+                false
+            }
+        }
+    }
+
+    fn generate_pending(&mut self, hwnd: HWND) {
+        let Some(f) = self.form.as_ref() else { return };
+        if f.kind != SnippetKind::Sensitive {
+            self.set_form_status("只有敏感条目可生成密码");
+            self.refresh_form_view(hwnd);
+            return;
+        }
+        if !self.save_form_impl(hwnd, false, false, false) {
+            return;
+        }
+        if let Some(f) = self.form.as_mut() {
+            f.clear_password_input();
+        }
+        let Some(id) = self.form.as_ref().and_then(|f| f.id.clone()) else { return };
+        let policy = self.form.as_ref().unwrap().policy.normalized();
+        let dir = self.dir.clone();
+        let now = xon_core::usage::now_ms();
+        let sealer = dpapi::DpapiSealer;
+        let mut rng = dpapi::OsRng;
+        let gen_res: Result<PlainSecret, String> = {
+            let Some(book) = self.snippet_book.as_mut() else { return };
+            match Self::ensure_snippet_key(book) {
+                Ok(()) => match book.generate_for(&id, &policy, &sealer, &mut rng) {
+                    Ok((pw, _fp)) => {
+                        let mut dummy = || [0u8; 32];
+                        match book
+                            .begin_pending(&id, &pw, &sealer, now, &mut dummy)
+                            .and_then(|_| book.save(&JsonSnippetStorage::new(&dir)))
+                        {
+                            Ok(()) => Ok(pw),
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            }
+        };
+        match gen_res {
+            Ok(pw) => {
+                let clip_res = match pw.as_str() {
+                    Ok(t) => self.write_snippet_clipboard(hwnd, t),
+                    Err(e) => Err(e.to_string()),
+                };
+                let status = match &clip_res {
+                    Ok(_) => "新密码已生成并作为待确认保存，已复制到剪贴板（30 秒后清空）；请在目标系统改密后回来确认".to_string(),
+                    Err(e) => format!("新密码已生成并待确认，但复制到剪贴板失败：{e}"),
+                };
+                if let Some(f) = self.form.as_mut() {
+                    f.has_pending = true;
+                    f.status = Some(status);
+                }
+                self.trace("snippet_generate_pending", &format!("ok=1 copied={}", clip_res.is_ok() as u8));
+                self.refresh_form_view(hwnd);
+            }
+            Err(e) => {
+                self.trace("snippet_generate_pending", "ok=0");
+                self.set_form_status(&format!("生成失败：{e}"));
+                self.refresh_form_view(hwnd);
+            }
+        }
+    }
+
+    fn copy_pending_password(&mut self, hwnd: HWND) {
+        let Some(id) = self.form.as_ref().and_then(|f| f.id.clone()) else { return };
+        let status = match self.snippet_secret(&id, true) {
+            Ok(sec) => match sec.as_str() {
+                Ok(t) => match self.write_snippet_clipboard(hwnd, t) {
+                    Ok(_) => "待确认密码已重新复制到剪贴板（30 秒后自动清空）".to_string(),
+                    Err(e) => format!("复制失败：{e}"),
+                },
+                Err(e) => format!("复制失败：{e}"),
+            },
+            Err(e) => format!("复制失败：{e}"),
+        };
+        self.trace("snippet_copy_pending", &format!("ok={}", status.starts_with("待确认")));
+        self.set_form_status(&status);
+        self.refresh_form_view(hwnd);
+    }
+
+    fn confirm_pending_password(&mut self, hwnd: HWND) {
+        let Some(id) = self.form.as_ref().and_then(|f| f.id.clone()) else { return };
+        let dir = self.dir.clone();
+        let now = xon_core::usage::now_ms();
+        let sealer = dpapi::DpapiSealer;
+        let res: Result<(), String> = {
+            let Some(book) = self.snippet_book.as_mut() else { return };
+            let mut dummy = || [0u8; 32];
+            book.confirm_pending(&id, &sealer, now, &mut dummy)
+                .and_then(|_| book.save(&JsonSnippetStorage::new(&dir)))
+        };
+        match res {
+            Ok(()) => {
+                if let Some(f) = self.form.as_mut() {
+                    f.has_pending = false;
+                    f.status = Some("已确认改密成功：新密码生效，修改时间已更新".to_string());
+                }
+                self.trace("snippet_confirm_pending", "ok=1");
+            }
+            Err(e) => {
+                self.trace("snippet_confirm_pending", "ok=0");
+                self.set_form_status(&format!("确认失败：{e}"));
+            }
+        }
+        self.refresh_form_view(hwnd);
+    }
+
+    fn cancel_pending_password(&mut self, hwnd: HWND) {
+        let Some(id) = self.form.as_ref().and_then(|f| f.id.clone()) else { return };
+        let dir = self.dir.clone();
+        let res: Result<(), String> = {
+            let Some(book) = self.snippet_book.as_mut() else { return };
+            book.cancel_pending(&id);
+            book.save(&JsonSnippetStorage::new(&dir))
+        };
+        match res {
+            Ok(()) => {
+                if let Some(f) = self.form.as_mut() {
+                    f.has_pending = false;
+                    f.status = Some("已放弃待确认密码，旧密码保持不变".to_string());
+                }
+                self.trace("snippet_cancel_pending", "ok=1");
+            }
+            Err(e) => {
+                self.trace("snippet_cancel_pending", "ok=0");
+                self.set_form_status(&format!("放弃失败：{e}"));
+            }
+        }
+        self.refresh_form_view(hwnd);
+    }
+
+    fn show_snippet_context_menu(&mut self, hwnd: HWND, row: usize, id: &str, x: i32, y: i32) {
+        let Some(s) = self.snippet_book.as_ref().and_then(|b| b.find(id)).cloned() else { return };
+        self.set_active(row as i32, hwnd);
+        let mut items: Vec<(usize, String)> = Vec::new();
+        if !s.account.trim().is_empty() {
+            items.push((tray::CM_SNIP_COPY_ACCOUNT, "复制账号".to_string()));
+        }
+        if s.is_sensitive() && s.has_password() {
+            items.push((tray::CM_SNIP_COPY_PASSWORD, "复制密码".to_string()));
+        }
+        if !s.is_sensitive() && !s.body.is_empty() {
+            items.push((tray::CM_SNIP_COPY_BODY, "复制正文".to_string()));
+        }
+        if !s.address.trim().is_empty() {
+            items.push((tray::CM_SNIP_OPEN_ADDRESS, "打开地址".to_string()));
+        }
+        items.push((tray::CM_SNIP_EDIT, "编辑".to_string()));
+        items.push((tray::CM_SNIP_DELETE, "删除".to_string()));
+        let colors = xon_core::theme::resolved_colors(&self.theme_module.appearance());
+        self.modal_guard += 1;
+        let picked = menu::show_menu(hwnd, (x, y), &items, colors, &self.cfg.font);
+        self.modal_guard = self.modal_guard.saturating_sub(1);
+        match picked {
+            Some(tray::CM_SNIP_COPY_ACCOUNT) => self.snippet_copy_account(hwnd, id),
+            Some(tray::CM_SNIP_COPY_PASSWORD) => self.snippet_copy_password(hwnd, id),
+            Some(tray::CM_SNIP_COPY_BODY) => self.snippet_copy_body(hwnd, id),
+            Some(tray::CM_SNIP_OPEN_ADDRESS) => self.snippet_open_address(hwnd, id),
+            Some(tray::CM_SNIP_EDIT) => self.open_form_for_edit(hwnd, id),
+            Some(tray::CM_SNIP_DELETE) => self.snippet_delete(hwnd, id),
+            _ => {}
+        }
+        self.after_modal(hwnd);
+        if self.visible {
+            self.draw(hwnd);
+        }
+    }
+
+    fn import_snippets(&mut self, hwnd: HWND) {
+        if self.snippet_book.is_none() {
+            self.notify_user("xon", "片段库未启用（先在 settings.json 设置 snippets_enabled: true）");
+            return;
+        }
+        let Some(path) = tray::pick_json_dialog(hwnd, &mut self.modal_guard) else { return };
+        self.after_modal(hwnd);
+        let mut text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(_) => {
+                self.notify_user("xon", "无法读取导入文件");
+                return;
+            }
+        };
+        let parsed = xon_core::snippets::import::parse_import(&text);
+        zeroize_string(&mut text);
+        let plan = match parsed {
+            Ok(p) => p,
+            Err(e) => {
+                self.notify_user("xon", &format!("导入解析失败：{e}"));
+                return;
+            }
+        };
+        let (added, updated) = {
+            let book = self.snippet_book.as_ref().unwrap();
+            xon_core::snippets::import::preview_import(book, &plan)
+        };
+        let msg = format!(
+            "将导入 {} 条（新增 {}、更新 {}），跳过 {} 条坏数据。\n同名条目更新，不同名新增。\n\n继续导入？",
+            plan.total(),
+            added,
+            updated,
+            plan.rejected_count()
+        );
+        if !tray::confirm_yes_no("导入片段模板", &msg) {
+            return;
+        }
+        let now = xon_core::usage::now_ms();
+        let sealer = dpapi::DpapiSealer;
+        let dir = self.dir.clone();
+        let has_pw = plan.entries.iter().any(|e| e.password.is_some());
+        if has_pw {
+            let key_res = {
+                let book = self.snippet_book.as_mut().unwrap();
+                Self::ensure_snippet_key(book)
+            };
+            if let Err(e) = key_res {
+                self.notify_user("xon", &format!("导入失败：{e}"));
+                return;
+            }
+        }
+        let res = {
+            let book = self.snippet_book.as_mut().unwrap();
+            let mut dummy = || [0u8; 32];
+            xon_core::snippets::import::apply_import(book, plan, &sealer, now, &mut dummy)
+                .and_then(|summary| book.save(&JsonSnippetStorage::new(&dir)).map(|_| summary))
+        };
+        match res {
+            Ok(summary) => {
+                self.trace(
+                    "snippet_import",
+                    &format!(
+                        "total={} added={} updated={} rejected={}",
+                        summary.total, summary.added, summary.updated, summary.rejected
+                    ),
+                );
+                self.notify_user(
+                    "xon",
+                    &format!(
+                        "导入完成：新增 {}、更新 {}、跳过 {}。程序不保留明文副本，请删除导入文件。",
+                        summary.added, summary.updated, summary.rejected
+                    ),
+                );
+                if self.visible {
+                    self.recompute(hwnd);
+                }
+            }
+            Err(e) => {
+                self.trace("snippet_import", "ok=0");
+                self.notify_user("xon", &format!("导入失败：{e}"));
+            }
         }
     }
 
@@ -364,10 +1376,26 @@ impl App {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis())
                 .unwrap_or(0);
-            let text = serde_json::to_string(&self.edit.text_string()).unwrap_or_default();
-            let query_json = serde_json::to_string(&self.query_string()).unwrap_or_default();
+            let redact = self
+                .form
+                .as_ref()
+                .is_some_and(|f| f.editing && f.editing_field == Some(FormField::Password));
+            let text = if redact {
+                "\"***\"".to_string()
+            } else {
+                serde_json::to_string(&self.edit.text_string()).unwrap_or_default()
+            };
+            let query_json = if redact {
+                "\"***\"".to_string()
+            } else {
+                serde_json::to_string(&self.query_string()).unwrap_or_default()
+            };
             let comp = String::from_utf16_lossy(&self.edit.comp);
-            let comp_json = serde_json::to_string(&comp).unwrap_or_default();
+            let comp_json = if redact {
+                "\"***\"".to_string()
+            } else {
+                serde_json::to_string(&comp).unwrap_or_default()
+            };
             let mut ime_open = -1;
             if self.last_hwnd != 0 {
                 unsafe {
@@ -440,6 +1468,11 @@ impl App {
             _ => self.theme_module.is_option_current(a),
         };
         let has_icon = |p: &str| self.icon_pixels.contains_key(p);
+        let snippet_ctx = self.snippet_book.as_ref().map(|b| SnippetContext {
+            entries: &b.entries,
+            usage: &b.usage,
+            now_ms: xon_core::usage::now_ms(),
+        });
         derive_view(&ViewParams {
             query: raw,
             selected: self.selected,
@@ -452,7 +1485,7 @@ impl App {
             is_option_current: &is_current,
             has_icon: &has_icon,
             acrylic_percent: self.acrylic_percent(),
-            snippets: None,
+            snippets: snippet_ctx.as_ref(),
         })
     }
 
@@ -582,6 +1615,12 @@ impl App {
                 if self.visible { self.draw(hwnd); }
             } else if self.visible {
                 self.draw(hwnd);
+            }
+        } else if id == TIMER_CLIP_CLEAR {
+            unsafe { let _ = KillTimer(Some(hwnd), TIMER_CLIP_CLEAR); }
+            if let Some(seq) = self.clip_seq.take() {
+                let cleared = clipboard::clear_if_sequence_matches(hwnd, seq);
+                self.trace("snippet_clip_clear", &format!("cleared={}", cleared as u8));
             }
         }
     }
@@ -944,8 +1983,8 @@ impl App {
             RowAction::Option(action) => {
                 self.run_command_action(action, hwnd);
             }
+            RowAction::Snippet(sref) => self.snippet_default_action(hwnd, &sref.id),
             RowAction::None => {}
-            RowAction::Snippet(_) => {}
         }
     }
 
@@ -1037,9 +2076,15 @@ impl App {
         };
         let dark_theme = self.theme_module.appearance().theme == xon_core::theme::ThemeMode::Dark;
         let mat_acrylic = self.applied_material == MaterialPref::Acrylic;
+        let input_masked = self
+            .form
+            .as_ref()
+            .is_some_and(|f| f.editing && f.editing_field == Some(FormField::Password));
         if let Some(r) = self.renderer.as_mut() {
             r.set_material_mode(mat_acrylic, dark_theme);
             r.set_acrylic_opacity(self.preview_opacity, self.committed_opacity);
+            r.set_input_masked(input_masked);
+            r.set_placeholder(if input_masked { "留空 = 不修改" } else { "想到什么了？" });
             if let Err(e) = r.render(
                 hwnd,
                 &self.edit,
@@ -1057,6 +2102,15 @@ impl App {
     }
 
     fn after_edit(&mut self, hwnd: HWND, query_changed: bool, event: &str) {
+        if self.form.is_some() {
+            self.draw(hwnd);
+            if self.form.as_ref().is_some_and(|f| f.editing) {
+                let pos = self.ime_anchor_dip();
+                unsafe { update_ime_position(hwnd, pos, self.dpi); }
+            }
+            self.trace(event, "");
+            return;
+        }
         if query_changed {
             self.browsing = false;
             self.selected = 0;
@@ -1072,9 +2126,23 @@ impl App {
     }
 
     fn show(&mut self, hwnd: HWND) {
+        if !self.visible {
+            self.paste_target = clipboard::capture_paste_target(hwnd);
+        }
         unsafe {
             self.reset_view_state(hwnd);
             self.refresh_usage();
+            if self.snippet_book.is_some() {
+                // Empty-query recent snippets need a view before the window size is
+                // computed so the window appears at its final height on the first frame.
+                let raw = self.query_string();
+                let state = self.build_view(&raw);
+                self.selected = state.selected;
+                if (state.target_height - self.logical_h).abs() > 0.01 {
+                    self.logical_h = state.target_height;
+                }
+                self.view = state;
+            }
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -1120,10 +2188,20 @@ impl App {
             let _ = self.apply_material_state(hwnd, true);
             force_foreground(hwnd);
             self.last_cursor = Some((pt.x, pt.y));
-            self.draw(hwnd);
+            if self.snippet_book.is_some() {
+                self.recompute(hwnd);
+            } else {
+                self.draw(hwnd);
+            }
             self.show_anim = Some(ShowAnim { start: Instant::now(), x, y });
             let _ = KillTimer(Some(hwnd), TIMER_SHOW);
             SetTimer(Some(hwnd), TIMER_SHOW, 16, None);
+            let pending = self.snippet_book.as_ref().map(|b| b.pending_count()).unwrap_or(0);
+            if pending > 0 && !self.pending_balloon_shown {
+                self.pending_balloon_shown = true;
+                tray::show_balloon(hwnd, "xon", &format!("有 {pending} 项待确认改密（旧密码仍有效）· Ctrl+回车 编辑处理"));
+                self.trace("snippet_pending_recovery", &format!("count={pending}"));
+            }
             self.trace("show", &format!("dpi={} pos=({},{}) size=({},{})", self.dpi, x, y, pw, ph));
         }
     }
@@ -1142,6 +2220,8 @@ impl App {
             }
             let _ = ShowWindow(hwnd, SW_HIDE);
             self.visible = false;
+            self.form = None;
+            self.form_return_query.clear();
             self.trace("hide", "");
             self.reset_view_state(hwnd);
             self.icon_pixels.clear();
@@ -1171,32 +2251,40 @@ impl App {
     }
 
     fn show_context_menu(&mut self, hwnd: HWND, row: usize, x: i32, y: i32) {
-        let Some(RowAction::Launch(app)) = self.view.rows.get(row).map(|r| r.action.clone()) else { return };
-        let location = reveal_path(&app.launch_path);
-        let Some(location) = location else { return };
-        self.set_active(row as i32, hwnd);
-
-        let items = vec![
-            (tray::CM_RUN_ADMIN, "以管理员身份运行".to_string()),
-            (tray::CM_REVEAL, "打开文件所在的位置".to_string()),
-        ];
-        let colors = xon_core::theme::resolved_colors(&self.theme_module.appearance());
-        self.modal_guard += 1;
-        let picked = menu::show_menu(hwnd, (x, y), &items, colors, &self.cfg.font);
-        self.modal_guard = self.modal_guard.saturating_sub(1);
-        match picked {
-            Some(id) if id == tray::CM_RUN_ADMIN => {
-                self.launch(hwnd, &app, true);
-                return;
+        let Some(action) = self.view.rows.get(row).map(|r| r.action.clone()) else { return };
+        match action {
+            RowAction::Snippet(sref) => {
+                self.show_snippet_context_menu(hwnd, row, &sref.id, x, y);
             }
-            Some(id) if id == tray::CM_REVEAL => {
-                let _ = tray::reveal_in_explorer(&location);
+            RowAction::Launch(app) => {
+                let location = reveal_path(&app.launch_path);
+                let Some(location) = location else { return };
+                self.set_active(row as i32, hwnd);
+
+                let items = vec![
+                    (tray::CM_RUN_ADMIN, "以管理员身份运行".to_string()),
+                    (tray::CM_REVEAL, "打开文件所在的位置".to_string()),
+                ];
+                let colors = xon_core::theme::resolved_colors(&self.theme_module.appearance());
+                self.modal_guard += 1;
+                let picked = menu::show_menu(hwnd, (x, y), &items, colors, &self.cfg.font);
+                self.modal_guard = self.modal_guard.saturating_sub(1);
+                match picked {
+                    Some(id) if id == tray::CM_RUN_ADMIN => {
+                        self.launch(hwnd, &app, true);
+                        return;
+                    }
+                    Some(id) if id == tray::CM_REVEAL => {
+                        let _ = tray::reveal_in_explorer(&location);
+                    }
+                    _ => {}
+                }
+                self.after_modal(hwnd);
+                if self.visible {
+                    self.draw(hwnd);
+                }
             }
             _ => {}
-        }
-        self.after_modal(hwnd);
-        if self.visible {
-            self.draw(hwnd);
         }
     }
 
@@ -1212,6 +2300,11 @@ impl App {
                 remove_paths.push(e.path.clone());
             }
             items.push(MenuItem::Sub("移除便携应用".to_string(), sub));
+        }
+        if self.cfg.snippets_enabled {
+            items.push(MenuItem::Sep);
+            items.push(MenuItem::Item(tray::TID_NEW_SNIPPET, "新建片段".to_string()));
+            items.push(MenuItem::Item(tray::TID_IMPORT_SNIPPETS, "导入片段模板…".to_string()));
         }
         items.push(MenuItem::Item(tray::TID_OPEN_CONFIG, "打开配置文件…".to_string()));
         items.push(MenuItem::Item(tray::TID_RESCAN, "重扫索引".to_string()));
@@ -1230,6 +2323,14 @@ impl App {
                         self.request_index_rebuild(hwnd);
                     }
                 }
+            }
+            Some(tray::TID_NEW_SNIPPET) => {
+                self.show(hwnd);
+                self.open_form_new(hwnd);
+            }
+            Some(tray::TID_IMPORT_SNIPPETS) => {
+                self.show(hwnd);
+                self.import_snippets(hwnd);
             }
             Some(tray::TID_OPEN_CONFIG) => self.open_config(),
             Some(tray::TID_RESCAN) => {
@@ -1278,9 +2379,16 @@ impl App {
         let Ok(cfg) = json5::from_str::<xon_core::config::Config>(&text) else { return };
 
         if cfg.autostart != self.applied_autostart {
-            match xon_core::autostart::apply(cfg.autostart) {
-                Ok(()) => self.applied_autostart = cfg.autostart,
-                Err(e) => self.trace("autostart_apply_err", &e),
+            let skipped = std::env::var_os("XON_TEST_HOOKS").is_some()
+                && std::env::var_os("XON_SKIP_AUTOSTART").is_some();
+            if skipped {
+                self.applied_autostart = cfg.autostart;
+                self.trace("autostart_skip", &format!("autostart={}", cfg.autostart));
+            } else {
+                match xon_core::autostart::apply(cfg.autostart) {
+                    Ok(()) => self.applied_autostart = cfg.autostart,
+                    Err(e) => self.trace("autostart_apply_err", &e),
+                }
             }
         }
         let mut rebuild = false;
@@ -1303,8 +2411,14 @@ impl App {
 
         let mat_changed = self.cfg.material != cfg.material;
         let old_opacity_raw = self.cfg.acrylic_opacity.clone();
+        let old_snippets_enabled = self.cfg.snippets_enabled;
         self.cfg = cfg;
         self.committed_opacity = self.cfg.acrylic_opacity_valid();
+        if self.cfg.snippets_enabled && !old_snippets_enabled {
+            self.init_snippets();
+        } else if !self.cfg.snippets_enabled && old_snippets_enabled {
+            self.disable_snippets();
+        }
         if self.cfg.acrylic_opacity != old_opacity_raw || self.cfg.acrylic_opacity_invalid_raw().is_some() {
             self.trace_invalid_opacity();
         }
@@ -1572,6 +2686,10 @@ unsafe fn handle_key_down(hwnd: HWND, state: &mut App, vk: u32, msg: u32, wparam
     let shift = key_down(VK_SHIFT.0);
     let alt = key_down(VK_MENU.0);
 
+    if state.form.is_some() {
+        return Some(state.handle_form_key(hwnd, vk, ctrl, shift));
+    }
+
     if alt && !ctrl {
         if (VK_0.0 as u32..=VK_9.0 as u32).contains(&vk) || (VK_NUMPAD0.0 as u32..=VK_NUMPAD9.0 as u32).contains(&vk) {
             let digit = if (VK_0.0 as u32..=VK_9.0 as u32).contains(&vk) {
@@ -1592,8 +2710,18 @@ unsafe fn handle_key_down(hwnd: HWND, state: &mut App, vk: u32, msg: u32, wparam
     }
 
     if ctrl {
+        if vk == VK_N.0 as u32 {
+            if state.snippet_book.is_some() {
+                state.open_form_new(hwnd);
+            }
+            return Some(LRESULT(0));
+        }
         if vk == VK_RETURN.0 as u32 {
-            state.activate(state.selected, true, hwnd);
+            if let Some(RowAction::Snippet(sref)) = state.selected_row_action() {
+                state.open_form_for_edit(hwnd, &sref.id);
+            } else {
+                state.activate(state.selected, true, hwnd);
+            }
             return Some(LRESULT(0));
         }
         if vk == VK_A.0 as u32 {
@@ -1685,7 +2813,15 @@ unsafe fn handle_key_down(hwnd: HWND, state: &mut App, vk: u32, msg: u32, wparam
             true
         }
         x if x == VK_RETURN.0 as u32 => {
-            state.activate(state.selected, shift && ctrl, hwnd);
+            if let Some(RowAction::Snippet(sref)) = state.selected_row_action() {
+                if shift {
+                    state.snippet_shift_action(hwnd, &sref.id);
+                } else {
+                    state.snippet_default_action(hwnd, &sref.id);
+                }
+            } else {
+                state.activate(state.selected, shift && ctrl, hwnd);
+            }
             true
         }
         x if x == VK_ESCAPE.0 as u32 => {
@@ -1713,14 +2849,17 @@ unsafe fn handle_key_down(hwnd: HWND, state: &mut App, vk: u32, msg: u32, wparam
 }
 
 unsafe fn handle_context_menu(hwnd: HWND, state: &mut App, lparam: LPARAM, from_mouse: bool) {
+    let mut origin = POINT { x: 0, y: 0 };
+    let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut origin);
     let (sx, sy) = if !from_mouse {
         tray::cursor_pos_screen()
     } else {
-        let (x, y) = (lparam.0 as i32, ((lparam.0 >> 16) as i32));
-        (x as i16 as i32, y as i16 as i32)
+        // WM_RBUTTONUP lparam is in client coordinates; convert to screen so the
+        // row hit-test and popup anchor use the same coordinate space.
+        let cx = (lparam.0 as i32) as i16 as i32;
+        let cy = ((lparam.0 >> 16) as i32) as i16 as i32;
+        (origin.x + cx, origin.y + cy)
     };
-    let mut origin = POINT { x: 0, y: 0 };
-    let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut origin);
     let scale = state.dpi / 96.0;
     let ly = (sy - origin.y) as f32 / scale;
     if let Some(row) = hit_row(state, ly) {
@@ -1813,7 +2952,11 @@ unsafe extern "system" fn wnd_proc(
                 state.reset_view_state(hwnd);
                 state.refresh_usage();
                 force_foreground(hwnd);
-                state.draw(hwnd);
+                if state.snippet_book.is_some() {
+                    state.recompute(hwnd);
+                } else {
+                    state.draw(hwnd);
+                }
             }
             LRESULT(0)
         }
@@ -1889,6 +3032,11 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, filtered)
         }
         WM_IME_STARTCOMPOSITION => {
+            if let Some(f) = &state.form {
+                if !f.editing {
+                    return LRESULT(0);
+                }
+            }
             state.edit.begin_composition();
             let pos = state.ime_anchor_dip(); update_ime_position(hwnd, pos, state.dpi);
             state.draw(hwnd);
@@ -1896,6 +3044,11 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_IME_COMPOSITION => {
+            if let Some(f) = &state.form {
+                if !f.editing {
+                    return LRESULT(0);
+                }
+            }
             let flags = lparam.0 as u32;
             let himc = ImmGetContext(hwnd);
             if himc.0.is_null() {
@@ -1969,6 +3122,12 @@ unsafe extern "system" fn wnd_proc(
             }
         }
         WM_CHAR => {
+            if let Some(f) = &state.form {
+                if !f.editing {
+                    state.pending_high = None;
+                    return LRESULT(0);
+                }
+            }
             let code = (wparam.0 & 0xffff) as u16;
             if (0xD800..=0xDBFF).contains(&code) {
                 state.pending_high = Some(code);
@@ -2082,6 +3241,9 @@ unsafe extern "system" fn wnd_proc(
                 t.remove();
             }
             state.icon_cache.flush_force();
+            if let Some(seq) = state.clip_seq.take() {
+                clipboard::clear_if_sequence_matches(hwnd, seq);
+            }
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -2443,17 +3605,28 @@ fn main() {
 
         let mut app = Box::new(App::new(store, cfg, system_theme, icon_queue.clone(), icon_results.clone(), index_req_tx, dpi));
         app.trace_invalid_opacity();
+        if app.cfg.snippets_enabled {
+            app.init_snippets();
+        }
         // Reconcile the Run key with current_exe() on every startup so moving or
         // rebuilding the exe updates the registered path even when `autostart` stays true.
         // Does not touch an existing StartupApproved value (respects Task Manager disable).
-        app.applied_autostart = match xon_core::autostart::reconcile(app.cfg.autostart) {
-            Ok(()) => {
-                app.trace("autostart_sync", &format!("autostart={}", app.cfg.autostart));
-                app.cfg.autostart
-            }
-            Err(e) => {
-                app.trace("autostart_sync_err", &e);
-                !app.cfg.autostart
+        let autostart_skipped = std::env::var_os("XON_TEST_HOOKS").is_some()
+            && std::env::var_os("XON_SKIP_AUTOSTART").is_some();
+        app.applied_autostart = if autostart_skipped {
+            // Isolated tests must never read/write the real HKCU Run entry.
+            app.trace("autostart_skip", &format!("autostart={}", app.cfg.autostart));
+            app.cfg.autostart
+        } else {
+            match xon_core::autostart::reconcile(app.cfg.autostart) {
+                Ok(()) => {
+                    app.trace("autostart_sync", &format!("autostart={}", app.cfg.autostart));
+                    app.cfg.autostart
+                }
+                Err(e) => {
+                    app.trace("autostart_sync_err", &e);
+                    !app.cfg.autostart
+                }
             }
         };
         let app_ptr = (&mut *app) as *mut App as *const c_void;

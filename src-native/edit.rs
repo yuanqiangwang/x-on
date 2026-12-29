@@ -20,9 +20,12 @@ impl EditBuffer {
     }
 
     pub fn reset(&mut self) {
+        // Clear through volatile writes: edit buffers may hold a typed password.
+        xon_core::snippets::crypto::zeroize_u16(&mut self.text);
         self.text.clear();
         self.caret = 0;
         self.anchor = 0;
+        xon_core::snippets::crypto::zeroize_u16(&mut self.comp);
         self.comp.clear();
         self.comp_cursor = 0;
         self.composing = false;
