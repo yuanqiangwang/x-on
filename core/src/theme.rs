@@ -35,6 +35,23 @@ pub enum ThemeMode {
     Dark,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemePref {
+    Auto,
+    Light,
+    Dark,
+}
+
+impl ThemePref {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThemePref::Auto => "auto",
+            ThemePref::Light => "light",
+            ThemePref::Dark => "dark",
+        }
+    }
+}
+
 impl ThemeMode {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -114,18 +131,6 @@ fn palette_id_for(colors: &ThemeColors) -> String {
 fn should_drop_preset_colors(pref: &str, system: ThemeMode, colors: &ThemeColors) -> bool {
     let target = effective_theme(pref, system);
     PALETTES.iter().any(|p| p.theme != target && same_colors(colors, &p.colors))
-}
-
-fn choice_for_value(value: &str) -> Option<ThemeChoice> {
-    if find_palette_opt(value).is_some() {
-        Some(ThemeChoice::Palette(value.to_string()))
-    } else if value == "default" {
-        Some(ThemeChoice::Default)
-    } else if matches!(value, "auto" | "light" | "dark") {
-        Some(ThemeChoice::Theme(value.to_string()))
-    } else {
-        None
-    }
 }
 
 fn find_palette_opt(id: &str) -> Option<&'static Palette> {
@@ -267,18 +272,16 @@ impl ThemeModule {
         Some(self.appearance())
     }
 
-    pub fn choice_for_option_value(&self, value: &str) -> Option<ThemeChoice> {
-        choice_for_value(value)
-    }
-
-    pub fn is_option_current(&self, value: &str) -> bool {
-        if crate::palettes::find_palette(value).is_some() {
-            return self.current_palette() == value;
+    pub fn is_option_current(&self, action: &crate::slash::CommandAction) -> bool {
+        use crate::slash::CommandAction;
+        match action {
+            CommandAction::ThemePref(pref) => self.current_theme() == pref.as_str(),
+            CommandAction::Palette(id) => {
+                crate::palettes::find_palette(id).is_some() && self.current_palette() == *id
+            }
+            CommandAction::DefaultColors => self.current_palette() == "default",
+            CommandAction::OpenConfig => false,
         }
-        if value == "default" {
-            return self.current_palette() == "default";
-        }
-        self.current_theme() == value
     }
 
     /// Commit a choice: write through `persist`, update committed values and clear preview.
@@ -787,6 +790,25 @@ mod tests {
         modded.insert("bg".into(), "#000001".into());
         t.apply_settings(Some("dark"), &modded);
         assert_eq!(t.current_palette(), "custom");
+    }
+
+    #[test]
+    fn is_option_current_by_structured_action() {
+        use crate::slash::CommandAction;
+        let mut t = ThemeModule::new(ThemeMode::Dark);
+        t.apply_settings(Some("dark"), &ocean().colors);
+        assert_eq!(t.is_option_current(&CommandAction::Palette("ocean".into())), true);
+        assert_eq!(t.is_option_current(&CommandAction::ThemePref(ThemePref::Dark)), true);
+        assert_eq!(t.is_option_current(&CommandAction::ThemePref(ThemePref::Light)), false);
+        assert_eq!(t.is_option_current(&CommandAction::ThemePref(ThemePref::Auto)), false);
+        assert_eq!(t.is_option_current(&CommandAction::DefaultColors), false);
+        assert_eq!(t.is_option_current(&CommandAction::Palette("default".into())), false); // not a palette id
+        assert_eq!(t.is_option_current(&CommandAction::OpenConfig), false);
+
+        t.apply_settings(Some("auto"), &ThemeColors::new());
+        assert_eq!(t.is_option_current(&CommandAction::ThemePref(ThemePref::Auto)), true);
+        assert_eq!(t.is_option_current(&CommandAction::DefaultColors), true);
+        assert_eq!(t.is_option_current(&CommandAction::Palette("ocean".into())), false);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 
 use crate::layout::logical_height;
 use crate::matcher::AppMatcher;
-use crate::slash::{filter_commands, filter_options, CommandDef};
+use crate::slash::{filter_commands, filter_options, CommandAction, CommandDef};
 use crate::system::system_emoji;
 use crate::AppInfo;
 
@@ -21,7 +21,7 @@ pub enum AvatarSpec {
 pub enum ViewAction {
     Launch(AppInfo),
     Command(usize),
-    Option(String),
+    Option(CommandAction),
     None,
 }
 
@@ -64,8 +64,8 @@ pub struct ViewState {
     pub active_cmd: Option<String>,
     pub footer: FooterView,
     pub target_height: f32,
-    /// Option value under the selection while a command with options is active.
-    pub preview_target: Option<String>,
+    /// Action of the option under selection while a command with options is active.
+    pub preview_target: Option<CommandAction>,
     pub empty_note: Option<String>,
 }
 
@@ -78,7 +78,7 @@ pub struct ViewParams<'a> {
     pub max_rows: usize,
     pub commands: &'a [CommandDef],
     pub matcher: &'a AppMatcher,
-    pub is_option_current: &'a dyn Fn(&str) -> bool,
+    pub is_option_current: &'a dyn Fn(&CommandAction) -> bool,
     pub has_icon: &'a dyn Fn(&str) -> bool,
 }
 
@@ -150,7 +150,7 @@ pub fn derive_view(p: &ViewParams<'_>) -> ViewState {
 
     let mut rows: Vec<ViewRow> = Vec::new();
     let mut filtered: Vec<usize> = Vec::new();
-    let mut opt_values: Vec<String> = Vec::new();
+    let mut opt_values: Vec<CommandAction> = Vec::new();
     let mut empty_note: Option<String> = None;
     let selected: i32;
     let show_list: bool;
@@ -165,7 +165,7 @@ pub fn derive_view(p: &ViewParams<'_>) -> ViewState {
                 let opts = filter_options(&p.commands[ci].options, q);
                 row_count = opts.len();
                 for (i, o) in opts.iter().enumerate() {
-                    let is_cur = (p.is_option_current)(&o.value);
+                    let is_cur = (p.is_option_current)(&o.action);
                     let sub = if is_cur { format!("当前 · {}", o.hint) } else { o.hint.clone() };
                     rows.push(ViewRow {
                         idx: i,
@@ -176,9 +176,9 @@ pub fn derive_view(p: &ViewParams<'_>) -> ViewState {
                         hover: p.hover_row == Some(i),
                         avatar: Some(AvatarSpec::Emoji(o.emoji.clone())),
                         is_note: false,
-                        action: ViewAction::Option(o.value.clone()),
+                        action: ViewAction::Option(o.action.clone()),
                     });
-                    opt_values.push(o.value.clone());
+                    opt_values.push(o.action.clone());
                 }
                 if row_count == 0 {
                     let labels: Vec<&str> = p.commands[ci].options.iter().map(|o| o.display_label()).collect();
@@ -312,6 +312,7 @@ pub fn derive_view(p: &ViewParams<'_>) -> ViewState {
 mod tests {
     use super::*;
     use crate::slash::build_commands;
+    use crate::theme::ThemePref;
     use crate::usage::UsageEntry;
     use std::collections::HashMap;
 
@@ -332,7 +333,7 @@ mod tests {
         m
     }
 
-    fn no_current(_: &str) -> bool {
+    fn no_current(_: &CommandAction) -> bool {
         false
     }
     fn no_icon(_: &str) -> bool {
@@ -455,7 +456,7 @@ mod tests {
     fn active_theme_command_sets_preview_target_and_current_flags() {
         let m = matcher_with(vec![]);
         let commands = build_commands();
-        let current_dark = |v: &str| v == "dark";
+        let current_dark = |a: &CommandAction| a == &CommandAction::ThemePref(ThemePref::Dark);
         let state = derive_view(&ViewParams {
             query: "/theme",
             selected: 3,
@@ -471,12 +472,12 @@ mod tests {
         assert_eq!(state.row_count, 9);
         assert_eq!(state.active_cmd.as_deref(), Some("theme"));
         assert_eq!(state.selected, 3);
-        assert_eq!(state.preview_target.as_deref(), Some("ocean"));
+        assert_eq!(state.preview_target, Some(CommandAction::Palette("ocean".into())));
         assert_eq!(state.rows[2].sub.as_deref(), Some("当前 · 固定深色"));
         assert!(state.rows[2].sub_current);
         assert!(!state.rows[3].sub_current);
         assert!(state.rows[3].selected);
-        assert_eq!(state.rows[3].action.as_option_value(), Some("ocean"));
+        assert_eq!(state.rows[3].action.as_option_action(), Some(&CommandAction::Palette("ocean".into())));
         assert!(state.footer.active_cmd && state.footer.in_slash && state.footer.has_valid_selection);
         assert_eq!(state.target_height, 444.0);
 
@@ -492,20 +493,20 @@ mod tests {
             is_option_current: &no_current,
             has_icon: &no_icon,
         });
-        assert_eq!(state.preview_target.as_deref(), Some("auto"));
+        assert_eq!(state.preview_target, Some(CommandAction::ThemePref(ThemePref::Auto)));
 
         let mut state = state;
         state.select(5);
         assert_eq!(state.selected, 5);
         assert!(!state.rows[0].selected && state.rows[5].selected);
-        assert_eq!(state.preview_target.as_deref(), Some("violet"));
+        assert_eq!(state.preview_target, Some(CommandAction::Palette("violet".into())));
         assert!(!state.rows[5].is_note);
     }
 
     impl ViewAction {
-        fn as_option_value(&self) -> Option<&str> {
+        fn as_option_action(&self) -> Option<&CommandAction> {
             match self {
-                ViewAction::Option(v) => Some(v.as_str()),
+                ViewAction::Option(a) => Some(a),
                 _ => None,
             }
         }

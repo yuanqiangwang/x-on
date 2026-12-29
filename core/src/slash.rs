@@ -1,21 +1,47 @@
 //! `/` command table & filtering — port of `src/commands.ts` (data + pure rules only).
 
 use crate::palettes::PALETTES;
-use crate::theme::{parse_theme_pref, THEME_PREFS};
+use crate::theme::{ThemeChoice, ThemePref};
+
+/// Structured intent carried by commands and their options.
+///
+/// Search keys and display labels live on `CommandOption`; this type carries only
+/// what executing or previewing an item should do. Material variants join this
+/// enum alongside the theme actions (without string re-parsing at dispatch).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandAction {
+    ThemePref(ThemePref),
+    Palette(String), // palette id
+    DefaultColors,
+    OpenConfig,
+}
+
+impl CommandAction {
+    /// Theme choice for preview/commit of theme-related actions; `None` for actions
+    /// that do not drive theme preview (e.g. opening settings).
+    pub fn theme_choice(&self) -> Option<ThemeChoice> {
+        match self {
+            CommandAction::ThemePref(pref) => Some(ThemeChoice::Theme(pref.as_str().to_string())),
+            CommandAction::Palette(id) => Some(ThemeChoice::Palette(id.clone())),
+            CommandAction::DefaultColors => Some(ThemeChoice::Default),
+            CommandAction::OpenConfig => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandOption {
-    pub value: String,
+    /// Search key matched by prefix in `filter_options`; also the fallback display text.
+    pub search_key: String,
     pub label: Option<String>,
     pub hint: String,
     pub emoji: String,
-    /// Present on palette preset options (commit as palette, preview as palette).
-    pub is_palette: bool,
+    pub action: CommandAction,
 }
 
 impl CommandOption {
     pub fn display_label(&self) -> &str {
-        self.label.as_deref().unwrap_or(&self.value)
+        self.label.as_deref().unwrap_or(&self.search_key)
     }
 }
 
@@ -24,6 +50,8 @@ pub struct CommandDef {
     pub name: &'static str,
     pub hint: &'static str,
     pub emoji: &'static str,
+    /// Direct action for leaf commands; `None` for commands with sub-options.
+    pub action: Option<CommandAction>,
     pub options: Vec<CommandOption>,
 }
 
@@ -34,20 +62,20 @@ impl CommandDef {
 }
 
 pub fn build_commands() -> Vec<CommandDef> {
-    let theme_options: Vec<CommandOption> = THEME_PREFS
+    let theme_options: Vec<CommandOption> = [ThemePref::Auto, ThemePref::Light, ThemePref::Dark]
         .iter()
         .map(|pref| {
             let (hint, emoji) = match *pref {
-                "light" => ("固定浅色", "☀️"),
-                "dark" => ("固定深色", "🌙"),
-                _ => ("跟随 Windows", "🔄"),
+                ThemePref::Light => ("固定浅色", "☀️"),
+                ThemePref::Dark => ("固定深色", "🌙"),
+                ThemePref::Auto => ("跟随 Windows", "🔄"),
             };
             CommandOption {
-                value: (*pref).to_string(),
+                search_key: pref.as_str().to_string(),
                 label: None,
                 hint: hint.to_string(),
                 emoji: emoji.to_string(),
-                is_palette: false,
+                action: CommandAction::ThemePref(*pref),
             }
         })
         .collect();
@@ -55,19 +83,19 @@ pub fn build_commands() -> Vec<CommandDef> {
     let mut theme_opts = theme_options;
     for p in PALETTES.iter() {
         theme_opts.push(CommandOption {
-            value: p.id.to_string(),
+            search_key: p.id.to_string(),
             label: Some(p.label.to_string()),
             hint: p.hint.to_string(),
             emoji: p.emoji.to_string(),
-            is_palette: true,
+            action: CommandAction::Palette(p.id.to_string()),
         });
     }
     theme_opts.push(CommandOption {
-        value: "default".to_string(),
+        search_key: "default".to_string(),
         label: Some("默认配色".to_string()),
         hint: "主题默认值".to_string(),
         emoji: "🎨".to_string(),
-        is_palette: false,
+        action: CommandAction::DefaultColors,
     });
 
     vec![
@@ -75,12 +103,37 @@ pub fn build_commands() -> Vec<CommandDef> {
             name: "theme",
             hint: "切换主题与配色",
             emoji: "🌗",
+            action: None,
             options: theme_opts,
         },
-        CommandDef { name: "light", hint: "切到浅色", emoji: "☀️", options: Vec::new() },
-        CommandDef { name: "dark", hint: "切到深色", emoji: "🌙", options: Vec::new() },
-        CommandDef { name: "auto", hint: "跟随 Windows", emoji: "🔄", options: Vec::new() },
-        CommandDef { name: "config", hint: "打开 settings.json", emoji: "📄", options: Vec::new() },
+        CommandDef {
+            name: "light",
+            hint: "切到浅色",
+            emoji: "☀️",
+            action: Some(CommandAction::ThemePref(ThemePref::Light)),
+            options: Vec::new(),
+        },
+        CommandDef {
+            name: "dark",
+            hint: "切到深色",
+            emoji: "🌙",
+            action: Some(CommandAction::ThemePref(ThemePref::Dark)),
+            options: Vec::new(),
+        },
+        CommandDef {
+            name: "auto",
+            hint: "跟随 Windows",
+            emoji: "🔄",
+            action: Some(CommandAction::ThemePref(ThemePref::Auto)),
+            options: Vec::new(),
+        },
+        CommandDef {
+            name: "config",
+            hint: "打开 settings.json",
+            emoji: "📄",
+            action: Some(CommandAction::OpenConfig),
+            options: Vec::new(),
+        },
     ]
 }
 
@@ -111,15 +164,10 @@ pub fn filter_options<'a>(options: &'a [CommandOption], query: &str) -> Vec<&'a 
     options
         .iter()
         .filter(|o| {
-            o.value.to_lowercase().starts_with(&q)
+            o.search_key.to_lowercase().starts_with(&q)
                 || o.label.as_deref().unwrap_or("").to_lowercase().starts_with(&q)
         })
         .collect()
-}
-
-/// Apply a non-palette option's default action (`parse_theme_pref` normalization).
-pub fn option_theme_pref(value: &str) -> &'static str {
-    parse_theme_pref(Some(value))
 }
 
 #[cfg(test)]
@@ -127,13 +175,66 @@ mod tests {
     use super::*;
 
     #[test]
-    fn command_table_and_filters() {
+    fn command_table_structure_and_leaf_actions() {
         let cmds = build_commands();
-        assert_eq!(cmds.len(), 5);
+        assert_eq!(cmds.iter().map(|c| c.name).collect::<Vec<_>>(), ["theme", "light", "dark", "auto", "config"]);
+        assert_eq!(cmds[0].action, None);
+        assert!(cmds[0].has_options());
         assert_eq!(cmds[0].options.len(), 3 + 5 + 1);
+
+        for (c, want) in cmds[1..].iter().zip([
+            CommandAction::ThemePref(ThemePref::Light),
+            CommandAction::ThemePref(ThemePref::Dark),
+            CommandAction::ThemePref(ThemePref::Auto),
+            CommandAction::OpenConfig,
+        ]) {
+            assert_eq!(c.action, Some(want));
+            assert!(c.options.is_empty() && !c.has_options());
+        }
+
         assert_eq!(filter_commands(&cmds, "").len(), 5);
         assert_eq!(filter_commands(&cmds, " th ")[0].name, "theme");
         assert_eq!(filter_commands(&cmds, "n").len(), 1); // only "config" contains 'n'
+    }
+
+    #[test]
+    fn theme_options_order_labels_hints_emoji_and_actions() {
+        let cmds = build_commands();
+        let opts = &cmds[0].options;
+
+        let expected_head = [
+            ("auto", "auto", "跟随 Windows", "🔄", ThemePref::Auto),
+            ("light", "light", "固定浅色", "☀️", ThemePref::Light),
+            ("dark", "dark", "固定深色", "🌙", ThemePref::Dark),
+        ];
+        for (i, (key, label, hint, emoji, pref)) in expected_head.into_iter().enumerate() {
+            let o = &opts[i];
+            assert_eq!(o.search_key, key);
+            assert_eq!(o.display_label(), label);
+            assert_eq!(o.hint, hint);
+            assert_eq!(o.emoji, emoji);
+            assert_eq!(o.action, CommandAction::ThemePref(pref));
+            assert_eq!(o.action.theme_choice(), Some(ThemeChoice::Theme(pref.as_str().to_string())));
+        }
+
+        for (j, p) in PALETTES.iter().enumerate() {
+            let o = &opts[3 + j];
+            assert_eq!(o.search_key, p.id);
+            assert_eq!(o.display_label(), p.label);
+            assert_eq!(o.hint, p.hint);
+            assert_eq!(o.emoji, p.emoji);
+            assert_eq!(o.action, CommandAction::Palette(p.id.to_string()));
+            assert_eq!(o.action.theme_choice(), Some(ThemeChoice::Palette(p.id.to_string())));
+        }
+
+        let last = &opts[opts.len() - 1];
+        assert_eq!(last.search_key, "default");
+        assert_eq!(last.display_label(), "默认配色");
+        assert_eq!(last.hint, "主题默认值");
+        assert_eq!(last.emoji, "🎨");
+        assert_eq!(last.action, CommandAction::DefaultColors);
+        assert_eq!(last.action.theme_choice(), Some(ThemeChoice::Default));
+        assert_eq!(CommandAction::OpenConfig.theme_choice(), None);
     }
 
     #[test]
@@ -142,9 +243,12 @@ mod tests {
         let opts = &cmds[0].options;
         let ocean = filter_options(opts, "o");
         assert_eq!(ocean.len(), 1);
-        assert_eq!(ocean[0].value, "ocean");
+        assert_eq!(ocean[0].search_key, "ocean");
+        assert_eq!(ocean[0].action, CommandAction::Palette("ocean".into()));
         assert!(filter_options(opts, "ark").is_empty()); // dark contains "ark" but prefix filter rejects
-        assert_eq!(filter_options(opts, "深")[0].value, "ocean"); // 深 prefixes 深海蓝
-        assert_eq!(filter_options(opts, "深海")[0].value, "ocean");
+        assert_eq!(filter_options(opts, "OCE")[0].search_key, "ocean"); // case-insensitive
+        assert_eq!(filter_options(opts, "深")[0].search_key, "ocean"); // 深 prefixes 深海蓝
+        assert_eq!(filter_options(opts, "深海")[0].search_key, "ocean");
+        assert_eq!(filter_options(opts, "  ")[0].search_key, "auto"); // whitespace-only query -> all options
     }
 }

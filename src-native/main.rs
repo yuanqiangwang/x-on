@@ -76,6 +76,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use edit::EditBuffer;
 use xon_core::layout::{self, logical_height, CHROME_H, INPUT_RIGHT, INPUT_X};
+use xon_core::slash::CommandAction;
 use xon_core::view::{derive_view, ViewAction as RowAction, ViewParams, ViewState};
 use render::Renderer;
 use tray::{MenuItem, Tray};
@@ -403,7 +404,7 @@ impl App {
     }
 
     fn build_view(&self, raw: &str) -> ViewState {
-        let is_current = |v: &str| self.theme_module.is_option_current(v);
+        let is_current = |a: &CommandAction| self.theme_module.is_option_current(a);
         let has_icon = |p: &str| self.icon_pixels.contains_key(p);
         derive_view(&ViewParams {
             query: raw,
@@ -530,11 +531,7 @@ impl App {
     }
 
     fn sync_preview(&mut self) {
-        let choice = self
-            .view
-            .preview_target
-            .as_deref()
-            .and_then(|v| self.theme_module.choice_for_option_value(v));
+        let choice = self.view.preview_target.as_ref().and_then(|a| a.theme_choice());
         if let Some(app) = self.theme_module.preview(choice) {
             self.apply_appearance(&app);
         }
@@ -767,23 +764,29 @@ impl App {
                     self.selected = 0;
                     self.browsing = false;
                     self.recompute(hwnd);
-                } else {
-                    match cmd.name {
-                        "light" | "dark" | "auto" => {
-                            let choice = xon_core::theme::ThemeChoice::Theme(cmd.name.to_string());
-                            self.commit_theme(choice, hwnd);
-                        }
-                        "config" => self.open_config(),
-                        _ => {}
-                    }
+                } else if let Some(action) = cmd.action.clone() {
+                    self.run_command_action(action, hwnd);
                 }
             }
-            RowAction::Option(value) => {
-                if let Some(choice) = self.theme_module.choice_for_option_value(&value) {
-                    self.commit_theme(choice, hwnd);
-                }
+            RowAction::Option(action) => {
+                self.run_command_action(action, hwnd);
             }
             RowAction::None => {}
+        }
+    }
+
+    fn run_command_action(&mut self, action: CommandAction, hwnd: HWND) {
+        match action {
+            CommandAction::ThemePref(pref) => {
+                self.commit_theme(xon_core::theme::ThemeChoice::Theme(pref.as_str().to_string()), hwnd);
+            }
+            CommandAction::Palette(id) => {
+                self.commit_theme(xon_core::theme::ThemeChoice::Palette(id), hwnd);
+            }
+            CommandAction::DefaultColors => {
+                self.commit_theme(xon_core::theme::ThemeChoice::Default, hwnd);
+            }
+            CommandAction::OpenConfig => self.open_config(),
         }
     }
 
