@@ -661,6 +661,9 @@ impl Renderer {
                     }
 
                     let name_col = lerp_color(self.colors.text_head, self.colors.accent, sel_t);
+                    let has_sub = r.sub.as_deref().is_some_and(|s| !s.is_empty());
+                    // Single-line name centers vertically on the row (matching idx/icon); two-line stays top-half.
+                    let (name_top, name_bot) = if has_sub { (y + 1.25, y + 18.75) } else { (y + 9.25, y + 26.75) };
                     if sel_t >= 0.999 {
                         let row_bg = blend_over_u8(self.colors.accent_row, bg_rgb);
                         let glow = to_colorref(blend_over_u8(self.colors.glow_color, row_bg));
@@ -672,9 +675,9 @@ impl Renderer {
                                 glow,
                                 D2D_RECT_F {
                                     left: 82.0 + gx,
-                                    top: y + 1.25 + gy,
+                                    top: name_top + gy,
                                     right: 613.0 + gx,
-                                    bottom: y + 18.75 + gy,
+                                    bottom: name_bot + gy,
                                 },
                                 HAlign::Left,
                                 true,
@@ -686,7 +689,7 @@ impl Renderer {
                         FontId::Name,
                         &r.name,
                         colorref_over(name_col, bg_rgb),
-                        D2D_RECT_F { left: 82.0, top: y + 1.25, right: 613.0, bottom: y + 18.75 },
+                        D2D_RECT_F { left: 82.0, top: name_top, right: 613.0, bottom: name_bot },
                         HAlign::Left,
                         true,
                     );
