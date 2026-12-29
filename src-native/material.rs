@@ -58,7 +58,18 @@ pub fn apply_backdrop(hwnd: windows::Win32::Foundation::HWND, acrylic: bool, for
         if acrylic {
             let m = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
             DwmExtendFrameIntoClientArea(hwnd, &m)?;
-            let st = if force_invalid_type { DWM_SYSTEMBACKDROP_TYPE(999) } else { DWMSBT_TRANSIENTWINDOW };
+            if force_invalid_type {
+                // Test hook: real DwmSetWindowAttribute OS failure with an unknown attribute ID.
+                let bad_attr = windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(9999);
+                let st = DWMSBT_TRANSIENTWINDOW;
+                return DwmSetWindowAttribute(
+                    hwnd,
+                    bad_attr,
+                    &st as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
+                    std::mem::size_of_val(&st) as u32,
+                );
+            }
+            let st = DWMSBT_TRANSIENTWINDOW;
             DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_SYSTEMBACKDROP_TYPE,
