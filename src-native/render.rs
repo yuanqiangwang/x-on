@@ -538,6 +538,50 @@ impl Renderer {
         }
     }
 
+    /// Draw Acrylic input text on a zero-cleared overlay and copy ONLY the input viewport
+    /// band 1:1 onto the main buffer. This clips horizontal overflow without painting
+    /// background-cover strips over the tint (which would double-composite the tint alpha
+    /// and leave darker, nearly opaque boxes around the magnifier and right edge).
+    fn draw_input_text_clipped_acrylic(
+        &mut self,
+        mdc: HDC,
+        pw: i32,
+        ph: i32,
+        text: &str,
+        rect: D2D_RECT_F,
+    ) {
+        let Some(gt) = self.clear_overlay(pw, ph) else { return };
+        self.draw_text(&gt, FontId::Input, text, colorref_over(self.colors.accent, (0, 0, 0)), rect, HAlign::Left, false);
+        let scale = self.dpi / 96.0;
+        let cl = px(INPUT_X - 3.0, scale).max(0);
+        let cr = px(INPUT_RIGHT + 3.0, scale).min(pw);
+        let ct = px(10.0, scale).max(0);
+        let cb = px(45.0, scale).min(ph);
+        if cr <= cl || cb <= ct {
+            return;
+        }
+        unsafe {
+            let _ = AlphaBlend(
+                mdc,
+                cl,
+                ct,
+                cr - cl,
+                cb - ct,
+                gt.GetMemoryDC(),
+                cl,
+                ct,
+                cr - cl,
+                cb - ct,
+                BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                },
+            );
+        }
+    }
+
     pub fn set_font(&mut self, font_name: &str) {
         let family = if font_name.trim().is_empty() { "Microsoft YaHei" } else { font_name.trim() };
         if self.font_name != family {
@@ -1093,28 +1137,24 @@ impl Renderer {
                 );
             } else {
                 let full_w = widths[rendered_len];
-                self.draw_text_layered(
-                    &target,
-                    mdc,
-                    pw,
-                    ph,
-                    FontId::Input,
-                    &rendered_text,
-                    self.colors.accent,
-                    D2D_RECT_F { left: origin_x, top: 12.0, right: origin_x + full_w + 8.0, bottom: 44.0 },
-                    HAlign::Left,
-                    false,
-                );
-                // Cover horizontal overflow outside the input viewport; the magnifier is
-                // drawn afterwards so erasing its region and redrawing is safe.
-                let left_strip = RECT { left: 0, top: px(10.0, scale), right: px(INPUT_X - 3.0, scale), bottom: px(45.0, scale) };
-                let right_strip = RECT { left: px(INPUT_RIGHT + 3.0, scale), top: px(10.0, scale), right: pw, bottom: px(45.0, scale) };
+                let input_rect = D2D_RECT_F { left: origin_x, top: 12.0, right: origin_x + full_w + 8.0, bottom: 44.0 };
                 if self.acrylic {
-                    let tint = self.bg_tint_rgba(bg_rgb);
-                    self.fill_premul_rect(mdc, left_strip, tint);
-                    self.fill_premul_rect(mdc, right_strip, tint);
+                    self.draw_input_text_clipped_acrylic(mdc, pw, ph, &rendered_text, input_rect);
                 } else {
+                    self.draw_text(
+                        &target,
+                        FontId::Input,
+                        &rendered_text,
+                        colorref_over(self.colors.accent, bg_rgb),
+                        input_rect,
+                        HAlign::Left,
+                        false,
+                    );
+                    // Cover horizontal overflow outside the input viewport; the magnifier is
+                    // drawn afterwards so erasing its region and redrawing is safe.
                     let cover = solid_brush(bg_rgb);
+                    let left_strip = RECT { left: 0, top: px(10.0, scale), right: px(INPUT_X - 3.0, scale), bottom: px(45.0, scale) };
+                    let right_strip = RECT { left: px(INPUT_RIGHT + 3.0, scale), top: px(10.0, scale), right: pw, bottom: px(45.0, scale) };
                     FillRect(mdc, &left_strip, cover);
                     FillRect(mdc, &right_strip, cover);
                     let _ = DeleteObject(HGDIOBJ(cover.0));
@@ -1472,6 +1512,56 @@ mod tests {
                 assert_eq!(ulw_p0 >> 24, expected_a, "frame {frame} background alpha must stay constant (got {ulw_p0:08x})");
                 assert_eq!(ulw_p1 >> 24, expected_a, "frame {frame} mid alpha must stay constant (got {ulw_p1:08x})");
                 assert_eq!(ulw_p0 & 0x00ff_ffff, premul_u32([7.0/255.0, 16.0/255.0, 24.0/255.0, acrylic_bg_alpha(true)], 1.0) & 0x00ff_ffff);
+            }
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn acrylic_input_render_leaves_side_strips_and_magnifier_bg_untouched() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, SetWindowPos, DestroyWindow, WS_EX_LAYERED, WS_POPUP, SWP_NOZORDER, SWP_SHOWWINDOW};
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED, windows::core::w!("STATIC"), windows::core::w!("xon_test_clip"),
+                WS_POPUP, 50, 50, 640, 94, None, None, None, None,
+            ).unwrap();
+            let _ = SetWindowPos(hwnd, None, 50, 50, 640, 94, SWP_NOZORDER | SWP_SHOWWINDOW);
+
+            let tm = xon_core::theme::ThemeModule::new(xon_core::theme::ThemeMode::Dark);
+            let colors = xon_core::theme::resolved_colors(&tm.appearance());
+            let mut r = Renderer::new(hwnd, 96.0, "Microsoft YaHei", colors).expect("renderer");
+            r.set_material_mode(true, true);
+
+            let empty = crate::edit::EditBuffer::new();
+            let footer = xon_core::view::FooterView::default();
+            let pp = PresentParams { window_alpha: 255, dst_pos: None };
+            r.render(hwnd, &empty, &[], false, &footer, &HashMap::new(), None, &|_| 255, pp).unwrap();
+            let clean_px = std::slice::from_raw_parts(r.ulw_bits as *const u32, 640 * 94).to_vec();
+
+            // Type long text that scrolls horizontally, plus a single CJK char case.
+            for s in ["的", "abcdefghijklmnoprstuvwxyz0123456789abcdefghijklmnoprstuvwxyz"] {
+                let mut edit = crate::edit::EditBuffer::new();
+                edit.insert_str(s);
+                r.render(hwnd, &edit, &[], false, &footer, &HashMap::new(), None, &|_| 255, pp).unwrap();
+                let cur = std::slice::from_raw_parts(r.ulw_bits as *const u32, 640 * 94);
+                // Pixels outside the input viewport [INPUT_X-3, INPUT_RIGHT+3] in the input band
+                // (y in 12..44px) must match the empty-background tint exactly — no cover strips.
+                for y in [12usize, 20, 24, 30, 40] {
+                    for x in [2usize, 10, 30, 36] {
+                        assert_eq!(cur[y * 640 + x], clean_px[y * 640 + x], "left strip pixel ({x},{y}) changed for {s}");
+                    }
+                    for x in [628usize, 632, 636] {
+                        assert_eq!(cur[y * 640 + x], clean_px[y * 640 + x], "right strip pixel ({x},{y}) changed for {s}");
+                    }
+                }
+                // Text inside the viewport must render with 100% opaque glyph interiors.
+                let max_a = cur[12 * 640..44 * 640]
+                    .iter()
+                    .filter(|p| (**p & 0x00ff_ffff) != 0 || (**p >> 24) == 255)
+                    .map(|p| p >> 24)
+                    .max()
+                    .unwrap_or(0);
+                assert_eq!(max_a, 255, "input glyphs should be opaque alpha=255 for {s}");
             }
             let _ = DestroyWindow(hwnd);
         }

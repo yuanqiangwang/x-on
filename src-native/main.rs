@@ -585,6 +585,11 @@ impl App {
         };
         let mut effective = material::effective_material(pref, reason);
 
+        let unchanged = effective == self.applied_material && reason == self.applied_fallback_reason;
+        if unchanged && !force {
+            return false;
+        }
+
         if effective == MaterialPref::Acrylic {
             if let Err(e) = material::apply_backdrop(hwnd, true, self.test_fallback_code == 6) {
                 self.trace("material_backdrop_err", &format!("api={e:?}"));
@@ -603,10 +608,6 @@ impl App {
             r.set_material_mode(effective == MaterialPref::Acrylic, dark_theme);
         }
 
-        let unchanged = effective == self.applied_material && reason == self.applied_fallback_reason;
-        if unchanged && !force {
-            return false;
-        }
         self.applied_material = effective;
         self.applied_fallback_reason = reason;
         let committed = MaterialPref::parse(&self.cfg.material).as_str();
@@ -1007,6 +1008,10 @@ impl App {
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y + rise, pw, ph, SWP_NOACTIVATE);
             self.visible = true;
             let _ = ShowWindow(hwnd, SW_SHOW);
+            // Re-apply material on the now-visible window while window_alpha is still 0:
+            // DWM detaches Acrylic on SW_HIDE and needs a live NONE->TRANSIENTWINDOW toggle
+            // on show to re-mount the backdrop layer for layered windows.
+            let _ = self.apply_material_state(hwnd, true);
             force_foreground(hwnd);
             self.last_cursor = Some((pt.x, pt.y));
             self.draw(hwnd);
@@ -1703,7 +1708,7 @@ unsafe extern "system" fn wnd_proc(
                 state.apply_appearance(&app);
                 dirty = true;
             }
-            if state.apply_material_state(hwnd, false) {
+            if state.apply_material_state(hwnd, true) {
                 dirty = true;
             }
             if dirty && IsWindowVisible(hwnd).as_bool() {

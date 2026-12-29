@@ -15,8 +15,8 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Accessibility::{HIGHCONTRASTW, HCF_HIGHCONTRASTON};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SystemParametersInfoW, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_ACTION,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SM_REMOTESESSION,
+    GetSystemMetrics, IsWindowVisible, SystemParametersInfoW, SPI_GETHIGHCONTRAST,
+    SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SM_REMOTESESSION,
 };
 
 use xon_core::config::MaterialPref;
@@ -50,15 +50,27 @@ pub fn effective_material(pref: MaterialPref, reason: Option<&'static str>) -> M
     }
 }
 
+/// Backdrop attribute sequence for enabling Acrylic depending on window visibility.
+/// A hidden window just sets TRANSIENTWINDOW; a visible window toggles NONE -> TRANSIENTWINDOW
+/// because DWM unmounts a layered window's backdrop visual on SW_HIDE and ignores setting
+/// DWMWA_SYSTEMBACKDROP_TYPE to its already-cached value on the next ShowWindow.
+fn acrylic_backdrop_sequence(visible: bool) -> [DWM_SYSTEMBACKDROP_TYPE; 2] {
+    if visible {
+        [DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW]
+    } else {
+        [DWMSBT_TRANSIENTWINDOW, DWMSBT_TRANSIENTWINDOW]
+    }
+}
+
 /// Apply or remove the DWM system backdrop for the main window.
-/// `force_invalid_type` (test hook only) passes an invalid enum value to `DwmSetWindowAttribute`
+/// `force_invalid_type` (test hook only) passes an invalid attribute ID to `DwmSetWindowAttribute`
 /// so the real OS API failure branch (`backdrop_api_failed`) can be exercised without mocks.
 pub fn apply_backdrop(hwnd: windows::Win32::Foundation::HWND, acrylic: bool, force_invalid_type: bool) -> windows::core::Result<()> {
     unsafe {
         if acrylic {
-            let m = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
-            DwmExtendFrameIntoClientArea(hwnd, &m)?;
             if force_invalid_type {
+                let m = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+                DwmExtendFrameIntoClientArea(hwnd, &m)?;
                 // Test hook: real DwmSetWindowAttribute OS failure with an unknown attribute ID.
                 let bad_attr = windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(9999);
                 let st = DWMSBT_TRANSIENTWINDOW;
@@ -69,13 +81,19 @@ pub fn apply_backdrop(hwnd: windows::Win32::Foundation::HWND, acrylic: bool, for
                     std::mem::size_of_val(&st) as u32,
                 );
             }
-            let st = DWMSBT_TRANSIENTWINDOW;
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_SYSTEMBACKDROP_TYPE,
-                &st as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
-                std::mem::size_of_val(&st) as u32,
-            )?;
+            let seq = acrylic_backdrop_sequence(IsWindowVisible(hwnd).as_bool());
+            let set_st = |st: DWM_SYSTEMBACKDROP_TYPE| {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    &st as *const DWM_SYSTEMBACKDROP_TYPE as *const c_void,
+                    std::mem::size_of_val(&st) as u32,
+                )
+            };
+            set_st(seq[0])?;
+            let m = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+            DwmExtendFrameIntoClientArea(hwnd, &m)?;
+            set_st(seq[1])?;
             Ok(())
         } else {
             let st = DWMSBT_NONE;
@@ -197,5 +215,11 @@ mod tests {
         }
         assert_eq!(effective_material(MaterialPref::Acrylic, None), MaterialPref::Acrylic);
         assert_eq!(effective_material(MaterialPref::Opaque, None), MaterialPref::Opaque);
+    }
+
+    #[test]
+    fn visible_backdrop_sequence_toggles_none_then_transientwindow() {
+        assert_eq!(acrylic_backdrop_sequence(true), [DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW]);
+        assert_eq!(acrylic_backdrop_sequence(false), [DWMSBT_TRANSIENTWINDOW, DWMSBT_TRANSIENTWINDOW]);
     }
 }
