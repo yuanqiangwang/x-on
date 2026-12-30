@@ -558,13 +558,16 @@ impl App {
         self.hide(hwnd);
         match target {
             Some(t) => match clipboard::send_paste(t, paste_mode) {
-                Ok(sent) => {
+                Ok(out) => {
                     self.trace(
                         "snippet_paste",
                         &format!(
-                            "kind={diag} mode={} target_pid={} sent={sent}",
+                            "kind={diag} mode={} requested={} downgraded={} target_pid={} sent={}",
+                            out.actual.as_str(),
                             paste_mode.as_str(),
-                            t.pid
+                            out.downgraded as u8,
+                            t.pid,
+                            out.sent
                         ),
                     );
                     true
