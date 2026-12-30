@@ -3052,7 +3052,8 @@ unsafe fn handle_key_down(hwnd: HWND, state: &mut App, vk: u32, msg: u32, wparam
                 state.selected = 0;
                 state.snip_filter = SnippetFilter::All;
                 state.recompute(hwnd);
-            } else if state.query_string().is_empty() && !state.snip_path.is_empty() {
+            } else if !state.snip_path.is_empty() {
+                state.edit.reset();
                 state.snip_path.pop();
                 if state.snip_path.is_empty() {
                     state.snip_restore = None;
