@@ -5,7 +5,7 @@
 //! {
 //!   "version": 2,
 //!   "tree": {
-//!     "$id": ["HOSP001"],
+//!     "$alias": ["HOSP001"],
 //!     "常州二院": {
 //!       "堡垒机": {
 //!         "账号": "zhangsan",
@@ -48,8 +48,8 @@ impl std::fmt::Debug for ImportValue {
 pub struct ImportOp {
     pub path: Vec<String>,
     pub value: ImportValue,
-    /// Optional `$id` on a secret leaf.
-    pub ids: Vec<String>,
+    /// Optional `$alias` on a secret leaf.
+    pub aliases: Vec<String>,
 }
 
 impl std::fmt::Debug for ImportOp {
@@ -57,21 +57,21 @@ impl std::fmt::Debug for ImportOp {
         f.debug_struct("ImportOp")
             .field("path", &self.path)
             .field("value", &self.value)
-            .field("ids", &self.ids)
+            .field("aliases", &self.aliases)
             .finish()
     }
 }
 
-pub struct BranchIdsOp {
+pub struct BranchAliasesOp {
     pub path: Vec<String>,
-    pub ids: Vec<String>,
+    pub aliases: Vec<String>,
 }
 
 pub struct ImportPlan {
     pub ops: Vec<ImportOp>,
     /// Branches declared in the template (ensured on merge).
     pub branches: Vec<Vec<String>>,
-    pub branch_ids: Vec<BranchIdsOp>,
+    pub branch_aliases: Vec<BranchAliasesOp>,
     pub rejected: Vec<String>,
 }
 
@@ -107,7 +107,7 @@ pub struct ImportSummary {
     pub total: usize,
 }
 
-fn parse_ids(v: &Value) -> Result<Vec<String>, String> {
+fn parse_aliases(v: &Value) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut push = |s: &str| {
         let t = s.trim();
@@ -118,7 +118,7 @@ fn parse_ids(v: &Value) -> Result<Vec<String>, String> {
     match v {
         Value::Array(arr) => {
             for item in arr {
-                let s = item.as_str().ok_or_else(|| "$id 必须是字符串数组".to_string())?;
+                let s = item.as_str().ok_or_else(|| "$alias 必须是字符串数组".to_string())?;
                 push(s);
             }
         }
@@ -127,7 +127,7 @@ fn parse_ids(v: &Value) -> Result<Vec<String>, String> {
                 push(&part);
             }
         }
-        _ => return Err("$id 必须是字符串数组".to_string()),
+        _ => return Err("$alias 必须是字符串数组".to_string()),
     }
     Ok(out)
 }
@@ -150,13 +150,13 @@ fn walk_branch(
     }
     for (key, value) in obj.iter_mut() {
         let mut child_path = path.to_vec();
-        if key == "$id" {
-            match parse_ids(value) {
-                Ok(ids) => {
+        if key == "$alias" {
+            match parse_aliases(value) {
+                Ok(aliases) => {
                     if root {
-                        reject(plan, path, "$id 不能放在模板根（放到医院/分支对象内）");
+                        reject(plan, path, "$alias 不能放在模板根（放到医院/分支对象内）");
                     } else {
-                        plan.branch_ids.push(BranchIdsOp { path: path.to_vec(), ids });
+                        plan.branch_aliases.push(BranchAliasesOp { path: path.to_vec(), aliases });
                     }
                 }
                 Err(e) => reject(plan, path, e),
@@ -180,14 +180,14 @@ fn walk_branch(
                     plan.ops.push(ImportOp {
                         path: child_path,
                         value: ImportValue::Normal(s.clone()),
-                        ids: Vec::new(),
+                        aliases: Vec::new(),
                     });
                 }
             }
             Value::Object(child) => {
                 if child.contains_key("$secret") {
                     let mut secret_plain: Option<PlainSecret> = None;
-                    let mut ids: Vec<String> = Vec::new();
+                    let mut aliases: Vec<String> = Vec::new();
                     let mut bad: Option<String> = None;
                     for (k, v) in child.iter_mut() {
                         match k.as_str() {
@@ -203,8 +203,8 @@ fn walk_branch(
                                     bad = Some("$secret 必须是非空明文字符串".to_string());
                                 }
                             },
-                            "$id" => match parse_ids(v) {
-                                Ok(x) => ids = x,
+                            "$alias" => match parse_aliases(v) {
+                                Ok(x) => aliases = x,
                                 Err(e) => bad = Some(e),
                             },
                             other => {
@@ -217,7 +217,7 @@ fn walk_branch(
                             plan.ops.push(ImportOp {
                                 path: child_path,
                                 value: ImportValue::Secret(plain),
-                                ids,
+                                aliases,
                             });
                         }
                         (Some(e), _) => reject(plan, &child_path, format!("{e}，已跳过")),
@@ -267,10 +267,10 @@ pub fn parse_import(input: &str) -> Result<ImportPlan, String> {
     let mut plan = ImportPlan {
         ops: Vec::new(),
         branches: Vec::new(),
-        branch_ids: Vec::new(),
+        branch_aliases: Vec::new(),
         rejected: Vec::new(),
     };
-    // Root `$id` is rejected inside walk_branch too; root keys like version/tree
+    // Root `$alias` is rejected inside walk_branch too; root keys like version/tree
     // never reach here because we selected the tree node.
     walk_branch(tree_obj, &[], 0, &mut plan, true);
     Ok(plan)
@@ -362,17 +362,17 @@ pub fn apply_import(
     let mut updated = 0usize;
     let mut skipped = rejected;
 
-    // Merge declared branches and branch IDs first (leaf conflicts still checked later).
+    // Merge declared branches and branch aliases first (leaf conflicts still checked later).
     for bpath in &plan.branches {
         if !bpath.is_empty() {
             let _ = ensure_branch_node(&mut book.root, bpath);
         }
     }
-    for bop in &plan.branch_ids {
+    for bop in &plan.branch_aliases {
         if let Ok(branch) = ensure_branch_node(&mut book.root, &bop.path) {
-            for id in &bop.ids {
-                if !branch.ids.iter().any(|x| x.eq_ignore_ascii_case(id)) {
-                    branch.ids.push(id.clone());
+            for alias in &bop.aliases {
+                if !branch.aliases.iter().any(|x| x.eq_ignore_ascii_case(alias)) {
+                    branch.aliases.push(alias.clone());
                 }
             }
         }
@@ -386,17 +386,20 @@ pub fn apply_import(
         let existed = book.node_at(&op.path).is_some();
         match op.value {
             ImportValue::Normal(v) => {
+                let parent = &op.path[..op.path.len() - 1];
+                let key = &op.path[op.path.len() - 1];
+                let p = ensure_branch_node(&mut book.root, parent).map_err(|_| "父分支不可用".to_string())?;
                 if existed {
-                    // Target is a leaf (branch conflicts were skipped above).
-                    let parent = &op.path[..op.path.len() - 1];
-                    let key = &op.path[op.path.len() - 1];
-                    let p = ensure_branch_node(&mut book.root, parent).map_err(|_| "父分支不可用".to_string())?;
-                    p.children.insert(key.clone(), Node::Leaf(v.into()));
+                    // Target is a leaf (branch conflicts were skipped above). Updating
+                    // a normal leaf keeps its `$uid` (and `$paste` override).
+                    match p.children.get_mut(key) {
+                        Some(Node::Leaf(old)) => old.value = v,
+                        _ => {
+                            p.children.insert(key.clone(), Node::Leaf(v.into()));
+                        }
+                    }
                     updated += 1;
                 } else {
-                    let parent = &op.path[..op.path.len() - 1];
-                    let key = &op.path[op.path.len() - 1];
-                    let p = ensure_branch_node(&mut book.root, parent).map_err(|_| "父分支不可用".to_string())?;
                     p.children.insert(key.clone(), Node::Leaf(v.into()));
                     added += 1;
                 }
@@ -404,14 +407,14 @@ pub fn apply_import(
             ImportValue::Secret(_) => {
                 let enc = enc.ok_or_else(|| "内部错误：缺少密文".to_string())?;
                 if existed {
-                    let ids = if op.ids.is_empty() { None } else { Some(op.ids.clone()) };
-                    book.replace_secret_enc(&op.path, enc, ids, sealer, now, random, true)?;
+                    let aliases = if op.aliases.is_empty() { None } else { Some(op.aliases.clone()) };
+                    book.replace_secret_enc(&op.path, enc, aliases, sealer, now, random, true)?;
                     updated += 1;
                 } else {
                     let parent = &op.path[..op.path.len() - 1];
                     let key = &op.path[op.path.len() - 1];
                     let mut leaf = SecretLeaf::new(enc, now);
-                    leaf.ids = op.ids.clone();
+                    leaf.aliases = op.aliases.clone();
                     let p = ensure_branch_node(&mut book.root, parent).map_err(|_| "父分支不可用".to_string())?;
                     p.children.insert(key.clone(), Node::Secret(leaf));
                     added += 1;
@@ -444,12 +447,12 @@ mod tests {
         let input = r#"{
           "version": 2,
           "tree": {
-            "$id": ["ROOTID"],
+            "$alias": ["ROOTID"],
             "常州二院": {
-              "$id": ["HOSP001", "常州二院"],
+              "$alias": ["HOSP001", "常州二院"],
               "堡垒机": {
                 "账号": "zhangsan",
-                "密码": {"$secret": "P@ss123", "$id": ["PW1"]},
+                "密码": {"$secret": "P@ss123", "$alias": ["PW1"]},
                 "地址": "https://hosp.example"
               },
               "$badkey": "x",
@@ -468,15 +471,15 @@ mod tests {
         assert!(paths.contains(&p(&["常州二院", "堡垒机", "地址"])));
         assert!(paths.contains(&p(&["普通"])));
         assert_eq!(plan.ops.len(), 4);
-        // Rejected: root $id, $badkey? ($ starts so rejected), 坏敏感, 坏数组, 空值, $evil = 6
+        // Rejected: root $alias, $badkey? ($ starts so rejected), 坏敏感, 坏数组, 空值, $evil = 6
         assert_eq!(plan.rejected.len(), 6, "{:?}", plan.rejected);
-        assert!(plan.branch_ids.iter().any(|b| b.path == p(&["常州二院"]) && b.ids == vec!["HOSP001", "常州二院"]));
+        assert!(plan.branch_aliases.iter().any(|b| b.path == p(&["常州二院"]) && b.aliases == vec!["HOSP001", "常州二院"]));
         let secret = plan.ops.iter().find(|o| o.path == p(&["常州二院", "堡垒机", "密码"])).unwrap();
         match &secret.value {
             ImportValue::Secret(s) => assert_eq!(s.as_str().unwrap(), "P@ss123"),
             _ => panic!("expected secret"),
         }
-        assert_eq!(secret.ids, vec!["PW1"]);
+        assert_eq!(secret.aliases, vec!["PW1"]);
         assert!(!format!("{secret:?}").contains("P@ss123"));
 
         assert!(parse_import("not json").is_err());
@@ -550,7 +553,7 @@ mod tests {
               "version": 2,
               "tree": {
                 "医院": {
-                  "$id": ["H1"],
+                  "$alias": ["H1"],
                   "账号": "new",
                   "密码": {"$secret": "newpw"},
                   "地址": "https://x.example"
@@ -573,9 +576,38 @@ mod tests {
         assert_eq!(book.decrypt_value(&p(&["医院", "密码"]), &seal).unwrap().as_str().unwrap(), "newpw");
         assert_eq!(book.normal_value(&p(&["医院", "地址"])), Some("https://x.example"));
         assert_eq!(book.normal_value(&p(&["普通"])), Some("x"));
-        assert!(book.branch_at(&p(&["医院"])).unwrap().ids.contains(&"H1".to_string()));
+        assert!(book.branch_at(&p(&["医院"])).unwrap().aliases.contains(&"H1".to_string()));
         // Old password fingerprint recorded in history.
         assert_eq!(book.secret_at(&p(&["医院", "密码"])).unwrap().history.len(), 1);
+    }
+
+    #[test]
+    fn legacy_id_key_is_rejected_and_counted_as_skipped() {
+        let plan = parse_import(
+            r#"{
+              "tree": {
+                "医院": {
+                  "$alias": ["H1"],
+                  "$id": ["OLD-BRANCH-ID"],
+                  "账号": "u",
+                  "密码": {"$secret": "pw", "$alias": ["P1"], "$id": ["OLD-PW-ID"]}
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        // `$alias` works; old `$id` is just an illegal reserved key.
+        assert_eq!(plan.branch_aliases.len(), 1);
+        assert_eq!(plan.branch_aliases[0].aliases, vec!["H1"]);
+        assert_eq!(plan.ops.len(), 1);
+        assert_eq!(plan.ops[0].path, p(&["医院", "账号"]));
+        assert_eq!(plan.rejected_count(), 2, "{:?}", plan.rejected);
+        assert!(plan.rejected.iter().all(|e| e.contains("$id")), "{:?}", plan.rejected);
+
+        let seal = sealer();
+        let book = Book::from_doc(StoredDoc::default(), &seal, &mut LoadReport::default());
+        let preview = preview_import(&book, &plan);
+        assert_eq!(preview, ImportPreview { added: 1, updated: 0, skipped: 2, total: 1 });
     }
 
     #[test]

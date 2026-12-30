@@ -2,7 +2,7 @@
 //!
 //! Every node (branch / normal leaf / secret leaf) is indexed with:
 //! - its full path key segments (concatenated, so pinyin initials reach any depth),
-//! - its own key name and every `$id` along the path (ID exact/prefix always
+//! - its own key name and every `$alias` along the path (alias exact/prefix always
 //!   outranks pinyin matches),
 //! - normal leaf value (content search, deliberately lower priority; never
 //!   indexed for secret leaves).
@@ -45,8 +45,8 @@ pub struct IndexedNode {
     pub name: String,
     /// Breadcrumb of the parent path (`根层` at top level).
     pub parent_crumb: String,
-    /// All `$id` values along the path including this node's own.
-    pub ids: Vec<String>,
+    /// All `$alias` values along the path including this node's own.
+    pub aliases: Vec<String>,
     pub key_fields: PinyinFields,
     pub path_raw: String,
     pub path_fields: PinyinFields,
@@ -56,8 +56,7 @@ pub struct IndexedNode {
     pub pending: bool,
     /// True when this node is a secret leaf or a branch containing one.
     pub has_sensitive: bool,
-    /// Frecency key: `$uid` for branches / secret leaves, `p:<path>` for
-    /// plain string leaves (a JSON string has nowhere to carry `$uid`).
+    /// Frecency key: the stable `$uid` of the node (all node kinds carry one).
     pub usage_key: String,
     pub modified_at: i64,
 }
@@ -81,11 +80,11 @@ impl SnippetIndex {
         self.entries.push(entry);
     }
 
-    fn visit_branch(&mut self, branch: &Branch, path: &mut Vec<String>, ancestor_ids: &[String]) {
-        let mut ids_here = ancestor_ids.to_vec();
-        for id in &branch.ids {
-            if !ids_here.iter().any(|x| x.eq_ignore_ascii_case(id)) {
-                ids_here.push(id.clone());
+    fn visit_branch(&mut self, branch: &Branch, path: &mut Vec<String>, ancestor_aliases: &[String]) {
+        let mut aliases_here = ancestor_aliases.to_vec();
+        for alias in &branch.aliases {
+            if !aliases_here.iter().any(|x| x.eq_ignore_ascii_case(alias)) {
+                aliases_here.push(alias.clone());
             }
         }
         for (key, node) in &branch.children {
@@ -100,10 +99,10 @@ impl SnippetIndex {
             let key_fields = pinyin_fields(key);
             match node {
                 Node::Branch(child) => {
-                    let mut ids = ids_here.clone();
-                    for id in &child.ids {
-                        if !ids.iter().any(|x| x.eq_ignore_ascii_case(id)) {
-                            ids.push(id.clone());
+                    let mut aliases = aliases_here.clone();
+                    for alias in &child.aliases {
+                        if !aliases.iter().any(|x| x.eq_ignore_ascii_case(alias)) {
+                            aliases.push(alias.clone());
                         }
                     }
                     self.push(IndexedNode {
@@ -111,7 +110,7 @@ impl SnippetIndex {
                         kind: NodeKind::Branch,
                         name: key.clone(),
                         parent_crumb,
-                        ids: ids.clone(),
+                        aliases: aliases.clone(),
                         key_fields,
                         path_raw: path_raw.clone(),
                         path_fields,
@@ -122,7 +121,7 @@ impl SnippetIndex {
                         usage_key: child.uid.clone(),
                         modified_at: 0,
                     });
-                    self.visit_branch(child, path, &ids);
+                    self.visit_branch(child, path, &aliases);
                 }
                 Node::Leaf(leaf) => {
                     let value = &leaf.value;
@@ -133,7 +132,7 @@ impl SnippetIndex {
                         kind: NodeKind::Normal,
                         name: key.clone(),
                         parent_crumb,
-                        ids: ids_here.clone(),
+                        aliases: aliases_here.clone(),
                         key_fields,
                         path_raw,
                         path_fields,
@@ -141,15 +140,15 @@ impl SnippetIndex {
                         value_fields,
                         pending: false,
                         has_sensitive: false,
-                        usage_key: plain_usage_key(path),
+                        usage_key: leaf.uid.clone(),
                         modified_at: 0,
                     });
                 }
                 Node::Secret(sec) => {
-                    let mut ids = ids_here.clone();
-                    for id in &sec.ids {
-                        if !ids.iter().any(|x| x.eq_ignore_ascii_case(id)) {
-                            ids.push(id.clone());
+                    let mut aliases = aliases_here.clone();
+                    for alias in &sec.aliases {
+                        if !aliases.iter().any(|x| x.eq_ignore_ascii_case(alias)) {
+                            aliases.push(alias.clone());
                         }
                     }
                     self.push(IndexedNode {
@@ -157,7 +156,7 @@ impl SnippetIndex {
                         kind: NodeKind::Secret,
                         name: key.clone(),
                         parent_crumb,
-                        ids,
+                        aliases,
                         key_fields,
                         path_raw,
                         path_fields,
@@ -180,18 +179,6 @@ impl SnippetIndex {
 
     pub fn by_path(&self, path: &[String]) -> Option<usize> {
         self.by_path.get(path).copied()
-    }
-}
-
-pub fn plain_usage_key(path: &[String]) -> String {
-    format!("p:{}", path.join("\u{1f}"))
-}
-
-pub fn node_usage_key(node: &Node, path: &[String]) -> String {
-    match node {
-        Node::Branch(b) => b.uid.clone(),
-        Node::Secret(s) => s.uid.clone(),
-        Node::Leaf(_) => plain_usage_key(path),
     }
 }
 
@@ -233,9 +220,9 @@ fn score_indexed(e: &IndexedNode, t: &str, qfull: &str, qinit: &str) -> Option<(
             best = Some(c);
         }
     };
-    // ID exact / prefix — always above pinyin.
-    for id in &e.ids {
-        let al = id.trim().to_lowercase();
+    // Alias exact / prefix — always above pinyin.
+    for alias in &e.aliases {
+        let al = alias.trim().to_lowercase();
         if al.is_empty() {
             continue;
         }
@@ -492,7 +479,7 @@ mod tests {
             "$uid": "root",
             "常州二院": {
                 "$uid": "hosp",
-                "$id": ["HOSP001", "常州二院"],
+                "$alias": ["HOSP001", "常州二院"],
                 "堡垒机": {
                     "$uid": "bj",
                     "账号": "zhangsan",
@@ -532,7 +519,7 @@ mod tests {
     }
 
     #[test]
-    fn id_exact_and_prefix_outrank_pinyin_matches() {
+    fn alias_exact_and_prefix_outrank_pinyin_matches() {
         let tree = sample();
         let hits = index_and_search(&tree, "HOSP001", SnippetFilter::All);
         assert_eq!(hits[0].tier, 0);
@@ -540,6 +527,21 @@ mod tests {
         let hits = index_and_search(&tree, "hosp", SnippetFilter::All);
         assert_eq!(hits[0].tier, 1);
         assert_eq!(hits[0].name, "常州二院");
+    }
+
+    #[test]
+    fn old_id_key_does_not_match_as_alias() {
+        let v = json!({
+            "$uid": "root",
+            "常州二院": {
+                "$uid": "hosp",
+                "$id": ["HOSP001"],
+                "堡垒机": {"$uid": "bj", "账号": "zhangsan"}
+            }
+        });
+        let tree = parse_root(&v, &mut ParseReport::default()).unwrap();
+        let hits = index_and_search(&tree, "HOSP001", SnippetFilter::All);
+        assert!(hits.is_empty(), "legacy $id must not act as alias: {hits:?}");
     }
 
     #[test]

@@ -1,12 +1,12 @@
 //! Snippet library v2 data model: a nested KV tree.
 //!
 //! Node forms (on disk, inside `snippets.json`):
-//! - branch  = JSON object; reserved keys `$uid` (stable UUID), `$id` (ID/alias array)
-//! - normal leaf = JSON string, or `{ "$value": "...", "$paste": "append"|"replace" }`
-//!   when it carries a paste-mode override
+//! - branch  = JSON object; reserved keys `$uid` (stable UUID), `$alias` (alias array)
+//! - normal leaf = JSON object `{ "$uid": ..., "$value": "...", "$paste"?: ... }`
+//!   (legacy bare string leaves are still read and get a `$uid` on next save)
 //! - secret leaf = JSON object `{ "$secret": "<base64 DPAPI ciphertext>", "$uid": ...,
 //!   "$modifiedAt": ..., "$pending": ..., "$pendingSince": ..., "$history": [...],
-//!   "$policy": {...}, "$paste": ... }`
+//!   "$policy": {...}, "$alias"?: [...], "$paste"?: ... }`
 //!
 //! User keys beginning with `$` are illegal. The tree is structurally transparent:
 //! branch structure, key names and normal leaf values are plaintext; only secret
@@ -148,8 +148,8 @@ impl NodeKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Branch {
     pub uid: String,
-    /// ID/alias list attached to this branch; participates in full-path search.
-    pub ids: Vec<String>,
+    /// Alias list attached to this branch; participates in full-path search.
+    pub aliases: Vec<String>,
     pub children: BTreeMap<String, Node>,
 }
 
@@ -161,7 +161,7 @@ impl Default for Branch {
 
 impl Branch {
     pub fn new() -> Self {
-        Self { uid: new_uid(), ids: Vec::new(), children: BTreeMap::new() }
+        Self { uid: new_uid(), aliases: Vec::new(), children: BTreeMap::new() }
     }
 
     /// Number of direct children.
@@ -213,7 +213,7 @@ impl Branch {
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretLeaf {
     pub uid: String,
-    pub ids: Vec<String>,
+    pub aliases: Vec<String>,
     /// base64(DPAPI(secret)) — never plaintext.
     pub secret_enc: String,
     /// base64(DPAPI(pending candidate)) waiting for user confirmation.
@@ -231,7 +231,7 @@ impl fmt::Debug for SecretLeaf {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SecretLeaf")
             .field("uid", &self.uid)
-            .field("ids", &self.ids)
+            .field("aliases", &self.aliases)
             .field("has_secret", &!self.secret_enc.is_empty())
             .field("has_pending", &self.pending_enc.is_some())
             .field("pending_since", &self.pending_since)
@@ -245,7 +245,7 @@ impl SecretLeaf {
     pub fn new(enc: String, now: i64) -> Self {
         Self {
             uid: new_uid(),
-            ids: Vec::new(),
+            aliases: Vec::new(),
             secret_enc: enc,
             pending_enc: None,
             pending_since: None,
@@ -309,17 +309,23 @@ impl Node {
             _ => None,
         }
     }
+    pub fn as_leaf(&self) -> Option<&Leaf> {
+        match self {
+            Node::Leaf(l) => Some(l),
+            _ => None,
+        }
+    }
     pub fn uid(&self) -> Option<&str> {
         match self {
             Node::Branch(b) => Some(&b.uid),
             Node::Secret(s) => Some(&s.uid),
-            Node::Leaf(_) => None,
+            Node::Leaf(l) => Some(&l.uid),
         }
     }
-    pub fn ids(&self) -> &[String] {
+    pub fn aliases(&self) -> &[String] {
         match self {
-            Node::Branch(b) => &b.ids,
-            Node::Secret(s) => &s.ids,
+            Node::Branch(b) => &b.aliases,
+            Node::Secret(s) => &s.aliases,
             Node::Leaf(_) => &[],
         }
     }
@@ -361,10 +367,10 @@ impl Branch {
     pub fn to_json(&self) -> Value {
         let mut map = Map::new();
         map.insert("$uid".to_string(), Value::String(self.uid.clone()));
-        if !self.ids.is_empty() {
+        if !self.aliases.is_empty() {
             map.insert(
-                "$id".to_string(),
-                Value::Array(self.ids.iter().map(|s| Value::String(s.clone())).collect()),
+                "$alias".to_string(),
+                Value::Array(self.aliases.iter().map(|s| Value::String(s.clone())).collect()),
             );
         }
         for (k, v) in &self.children {
@@ -379,10 +385,10 @@ impl SecretLeaf {
         let mut map = Map::new();
         map.insert("$secret".to_string(), Value::String(self.secret_enc.clone()));
         map.insert("$uid".to_string(), Value::String(self.uid.clone()));
-        if !self.ids.is_empty() {
+        if !self.aliases.is_empty() {
             map.insert(
-                "$id".to_string(),
-                Value::Array(self.ids.iter().map(|s| Value::String(s.clone())).collect()),
+                "$alias".to_string(),
+                Value::Array(self.aliases.iter().map(|s| Value::String(s.clone())).collect()),
             );
         }
         map.insert("$modifiedAt".to_string(), Value::Number(self.modified_at.into()));
@@ -440,10 +446,10 @@ impl PasteMode {
     }
 }
 
-/// Normal leaf. Serialized as a bare JSON string unless a `$paste` override is
-/// present (then as `{ "$value": "...", "$paste": "append"|"replace" }`).
+/// Normal leaf. Always serialized as `{ "$uid": "...", "$value": "...", "$paste"?: ... }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Leaf {
+    pub uid: String,
     pub value: String,
     /// `$paste` override; `None` = follow the layer default (replace when the
     /// same layer contains any secret leaf, otherwise append).
@@ -452,7 +458,7 @@ pub struct Leaf {
 
 impl Leaf {
     pub fn new(value: impl Into<String>) -> Self {
-        Self { value: value.into(), paste: None }
+        Self { uid: new_uid(), value: value.into(), paste: None }
     }
 }
 
@@ -470,15 +476,13 @@ impl From<&str> for Leaf {
 
 impl Leaf {
     pub fn to_json(&self) -> Value {
-        match self.paste {
-            None => Value::String(self.value.clone()),
-            Some(mode) => {
-                let mut map = Map::new();
-                map.insert("$value".to_string(), Value::String(self.value.clone()));
-                map.insert("$paste".to_string(), Value::String(mode.as_str().to_string()));
-                Value::Object(map)
-            }
+        let mut map = Map::new();
+        map.insert("$uid".to_string(), Value::String(self.uid.clone()));
+        map.insert("$value".to_string(), Value::String(self.value.clone()));
+        if let Some(mode) = self.paste {
+            map.insert("$paste".to_string(), Value::String(mode.as_str().to_string()));
         }
+        Value::Object(map)
     }
 }
 
@@ -525,12 +529,12 @@ fn path_display(path: &[String]) -> String {
     }
 }
 
-fn parse_ids(v: &Value) -> Result<Vec<String>, String> {
+fn parse_aliases(v: &Value) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     match v {
         Value::Array(arr) => {
             for item in arr {
-                let s = item.as_str().ok_or_else(|| "$id 必须是字符串数组".to_string())?;
+                let s = item.as_str().ok_or_else(|| "$alias 必须是字符串数组".to_string())?;
                 let t = s.trim();
                 if !t.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(t)) {
                     out.push(t.to_string());
@@ -544,7 +548,7 @@ fn parse_ids(v: &Value) -> Result<Vec<String>, String> {
                 }
             }
         }
-        _ => return Err("$id 必须是字符串数组".to_string()),
+        _ => return Err("$alias 必须是字符串数组".to_string()),
     }
     Ok(out)
 }
@@ -562,9 +566,9 @@ fn parse_branch_obj(obj: &Map<String, Value>, depth: usize, report: &mut ParseRe
             }
         }
     }
-    if let Some(v) = obj.get("$id") {
-        match parse_ids(v) {
-            Ok(ids) => branch.ids = ids,
+    if let Some(v) = obj.get("$alias") {
+        match parse_aliases(v) {
+            Ok(aliases) => branch.aliases = aliases,
             Err(e) => {
                 report.skip(&path_display(path), e);
             }
@@ -572,7 +576,7 @@ fn parse_branch_obj(obj: &Map<String, Value>, depth: usize, report: &mut ParseRe
     }
     for (k, v) in obj {
         if k.starts_with('$') {
-            if k != "$uid" && k != "$id" {
+            if k != "$uid" && k != "$alias" {
                 report.skip(&path_display(path), format!("未知保留键 {k}，已跳过"));
             }
             continue;
@@ -607,8 +611,8 @@ fn parse_secret_obj(obj: &Map<String, Value>, report: &mut ParseReport, path: &[
                 Some(s) => leaf.uid = s.trim().to_string(),
                 None => report.skip(&path_display(path), "$uid 必须是非空字符串，已重新生成"),
             },
-            "$id" => match parse_ids(v) {
-                Ok(ids) => leaf.ids = ids,
+            "$alias" => match parse_aliases(v) {
+                Ok(aliases) => leaf.aliases = aliases,
                 Err(e) => report.skip(&path_display(path), e),
             },
             "$modifiedAt" => match v.as_i64() {
@@ -650,7 +654,7 @@ fn parse_secret_obj(obj: &Map<String, Value>, report: &mut ParseReport, path: &[
                 None => report.skip(&path_display(path), "$paste 必须是 append 或 replace，已忽略"),
             },
             other if other.starts_with('$') => {
-                return Err(format!("敏感叶含未知保留键 {other}"));
+                report.skip(&path_display(path), format!("敏感叶含未知保留键 {other}，已忽略"));
             }
             other => {
                 return Err(format!("敏感叶不能包含普通键 {other}"));
@@ -669,12 +673,16 @@ fn parse_leaf_obj(obj: &Map<String, Value>, report: &mut ParseReport, path: &[St
     for (k, v) in obj {
         match k.as_str() {
             "$value" => {}
+            "$uid" => match v.as_str().filter(|s| !s.trim().is_empty()) {
+                Some(s) => leaf.uid = s.trim().to_string(),
+                None => report.skip(&path_display(path), "$uid 必须是非空字符串，已重新生成"),
+            },
             "$paste" => match v.as_str().and_then(PasteMode::parse) {
                 Some(m) => leaf.paste = Some(m),
                 None => report.skip(&path_display(path), "$paste 必须是 append 或 replace，已忽略"),
             },
             other if other.starts_with('$') => {
-                return Err(format!("普通叶含未知保留键 {other}"));
+                report.skip(&path_display(path), format!("普通叶含未知保留键 {other}，已忽略"));
             }
             other => {
                 return Err(format!("普通叶不能包含普通键 {other}"));
@@ -791,6 +799,7 @@ mod tests {
         assert!(validate_key("账号").is_ok());
         assert!(validate_key("hosp-1").is_ok());
         assert!(validate_key("$id").is_err());
+        assert!(validate_key("$alias").is_err());
         assert!(validate_key("$secret").is_err());
         assert!(validate_key("").is_err());
         assert!(validate_key(" a ").is_err());
@@ -801,15 +810,18 @@ mod tests {
     fn tree_roundtrip_serialization() {
         let mut root = Branch::new();
         let mut hos = Branch::new();
-        hos.ids = vec!["HOSP001".into(), "常州二院".into()];
+        hos.aliases = vec!["HOSP001".into(), "常州二院".into()];
         hos.children.insert("账号".into(), Node::Leaf(Leaf::new("zhangsan")));
         host_secret(&mut hos, "密码", "ZW5j", 1234);
         root.children.insert("常州二院".into(), Node::Branch(hos));
         let v = root.to_json();
         assert!(v["常州二院"]["$uid"].is_string());
-        assert_eq!(v["常州二院"]["$id"][0], "HOSP001");
-        assert_eq!(v["常州二院"]["账号"], "zhangsan");
+        assert_eq!(v["常州二院"]["$alias"][0], "HOSP001");
+        assert_eq!(v["常州二院"]["账号"]["$value"], "zhangsan");
+        assert!(v["常州二院"]["账号"]["$uid"].is_string());
         assert_eq!(v["常州二院"]["密码"]["$secret"], "ZW5j");
+        assert!(v["常州二院"]["密码"]["$alias"].is_array());
+        assert!(v.get("$alias").is_none());
         let mut report = ParseReport::default();
         let back = parse_root(&v, &mut report).unwrap();
         assert!(!report.has_problems());
@@ -829,7 +841,9 @@ mod tests {
         root.children.insert("默认叶".into(), Node::Leaf(Leaf::new("plain")));
 
         let v = root.to_json();
-        assert_eq!(v["默认叶"], Value::String("plain".into()));
+        assert_eq!(v["默认叶"]["$value"], "plain");
+        assert!(v["默认叶"]["$uid"].is_string());
+        assert!(v["默认叶"].get("$paste").is_none());
         assert_eq!(v["替换叶"]["$value"], "value");
         assert_eq!(v["替换叶"]["$paste"], "replace");
         assert_eq!(v["追加敏感"]["$paste"], "append");
@@ -837,7 +851,10 @@ mod tests {
         let mut report = ParseReport::default();
         let back = parse_root(&v, &mut report).unwrap();
         assert!(!report.has_problems(), "{:?}", report.errors);
-        assert_eq!(back.children["替换叶"], Node::Leaf(Leaf { value: "value".into(), paste: Some(PasteMode::Replace) }));
+        let replaced = back.children["替换叶"].as_leaf().unwrap();
+        assert_eq!(replaced.uid, v["替换叶"]["$uid"].as_str().unwrap());
+        assert_eq!(replaced.value, "value");
+        assert_eq!(replaced.paste, Some(PasteMode::Replace));
         assert_eq!(back.children["追加敏感"].paste_override(), Some(PasteMode::Append));
         assert_eq!(back.children["默认叶"].paste_override(), None);
 
@@ -860,7 +877,7 @@ mod tests {
     fn host_secret(branch: &mut Branch, key: &str, enc: &str, now: i64) {
         let mut s = SecretLeaf::new(enc.to_string(), now);
         s.uid = "11111111-1111-4111-8111-111111111111".into();
-        s.ids = vec!["P1".into()];
+        s.aliases = vec!["P1".into()];
         s.pending_enc = Some("cGVuZA==".into());
         s.pending_since = Some(now + 1);
         s.history = vec!["fp1".into()];
@@ -868,11 +885,38 @@ mod tests {
     }
 
     #[test]
+    fn legacy_id_key_is_not_recognized_as_alias() {
+        let v = json!({
+            "$uid": "root-uid",
+            "医院": {
+                "$uid": "hosp-uid",
+                "$id": ["OLD-ALIAS"],
+                "$alias": ["NEW-ALIAS"],
+                "账号": "u"
+            },
+            "密码": {"$secret": "ZW5j", "$uid": "sec-uid", "$id": ["OLD-PW"], "$alias": ["NEW-PW"]},
+            "旧普通叶": {"$value": "v", "$id": ["OLD-LEAF"]}
+        });
+        let mut report = ParseReport::default();
+        let root = parse_root(&v, &mut report).unwrap();
+        let hos = root.children["医院"].as_branch().unwrap();
+        assert_eq!(hos.aliases, vec!["NEW-ALIAS"]);
+        assert!(!hos.aliases.iter().any(|a| a == "OLD-ALIAS"));
+        let sec = root.children["密码"].as_secret().unwrap();
+        assert_eq!(sec.aliases, vec!["NEW-PW"]);
+        let leaf = root.children["旧普通叶"].as_leaf().unwrap();
+        assert_eq!(leaf.value, "v");
+        assert_eq!(leaf.paste, None);
+        assert!(report.errors.iter().any(|e| e.contains("$id")), "{:?}", report.errors);
+        assert!(report.skipped >= 3);
+    }
+
+    #[test]
     fn tolerant_parse_skips_bad_nodes_and_reports() {
         let v = json!({
             "$uid": "root-uid",
             "好分支": {
-                "$id": ["A1"],
+                "$alias": ["A1"],
                 "账号": "ok",
                 "$badmeta": "x",
                 "$用户键": "bad",

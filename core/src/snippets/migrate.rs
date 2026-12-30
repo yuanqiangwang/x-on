@@ -1,7 +1,7 @@
 //! One-shot migration from snippet library v1 (flat records) to v2 (KV tree).
 //!
 //! v1 entries are split into paths by `·`; account / password / address / body
-//! become leaves under that path; aliases and tags become the branch `$id`.
+//! become leaves under that path; aliases and tags become the branch `$alias`.
 //! Legacy ciphertext fields (`passwordEnc`, `pendingEnc`, history fingerprints
 //! and the sealed HMAC key) are carried over verbatim — no decryption needed.
 //!
@@ -97,10 +97,10 @@ fn ensure_branch<'a>(root: &'a mut Branch, path: &[String]) -> &'a mut Branch {
     cur
 }
 
-fn merge_ids(branch: &mut Branch, ids: &[String]) {
-    for id in ids {
-        if !branch.ids.iter().any(|x| x.eq_ignore_ascii_case(id)) {
-            branch.ids.push(id.clone());
+fn merge_aliases(branch: &mut Branch, aliases: &[String]) {
+    for alias in aliases {
+        if !branch.aliases.iter().any(|x| x.eq_ignore_ascii_case(alias)) {
+            branch.aliases.push(alias.clone());
         }
     }
 }
@@ -155,10 +155,10 @@ pub fn migrate_v1(root: &Value) -> Result<Migrated, String> {
             report.errors.push(format!("第 {} 条：缺少名称，已跳过", i + 1));
             continue;
         }
-        let mut ids = parse_list(s.get("aliases"));
+        let mut aliases = parse_list(s.get("aliases"));
         for tag in parse_list(s.get("tags")) {
-            if !ids.iter().any(|x| x.eq_ignore_ascii_case(&tag)) {
-                ids.push(tag);
+            if !aliases.iter().any(|x| x.eq_ignore_ascii_case(&tag)) {
+                aliases.push(tag);
             }
         }
         let account = text(s.get("account"));
@@ -191,11 +191,11 @@ pub fn migrate_v1(root: &Value) -> Result<Migrated, String> {
             .unwrap_or_default();
         let modified_at = s.get("modifiedAt").and_then(|v| v.as_i64()).unwrap_or(0);
 
-        // Entry IDs/aliases + tags attach to the top-level segment (the named
-        // institution / group), so ID search hits that branch and its descendants.
+        // Entry aliases + tags attach to the top-level segment (the named
+        // institution / group), so alias search hits that branch and its descendants.
         {
             let top = ensure_branch(&mut tree, &segs[..1]);
-            merge_ids(top, &ids);
+            merge_aliases(top, &aliases);
         }
         let branch = ensure_branch(&mut tree, &segs);
 
@@ -319,10 +319,11 @@ mod tests {
         assert_eq!(m.hmac_key.as_deref(), Some("c2VhbGVk"));
 
         let hos = m.root.children["常州二院"].as_branch().unwrap();
-        assert_eq!(hos.ids, vec!["HOSP001", "医院", "堡垒机"]);
+        assert_eq!(hos.aliases, vec!["HOSP001", "医院", "堡垒机"]);
         let bj = hos.children["堡垒机"].as_branch().unwrap();
-        assert_eq!(bj.children["账号"], Node::Leaf("zhangsan".into()));
-        assert_eq!(bj.children["地址"], Node::Leaf("https://hosp.example".into()));
+        assert_eq!(bj.children["账号"].as_leaf().unwrap().value, "zhangsan");
+        assert!(bj.children["账号"].as_leaf().unwrap().uid.len() == 36);
+        assert_eq!(bj.children["地址"].as_leaf().unwrap().value, "https://hosp.example");
         let pw = bj.children["密码"].as_secret().unwrap();
         assert_eq!(pw.secret_enc, "ZW5jLXBhc3M=");
         assert_eq!(pw.pending_enc.as_deref(), Some("cGVuZC1lbmM="));
@@ -333,8 +334,8 @@ mod tests {
         assert_eq!(pw.modified_at, 456);
 
         let addr = m.root.children["公司地址"].as_branch().unwrap();
-        assert_eq!(addr.ids, vec!["addr", "常用", "文本"]);
-        assert_eq!(addr.children["正文"], Node::Leaf("北京市海淀区某路 1 号".into()));
+        assert_eq!(addr.aliases, vec!["addr", "常用", "文本"]);
+        assert_eq!(addr.children["正文"].as_leaf().unwrap().value, "北京市海淀区某路 1 号");
 
         // Usage follows the migrated target node uid.
         let pw_uid = pw.uid.clone();

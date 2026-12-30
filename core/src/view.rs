@@ -1057,7 +1057,7 @@ mod tests {
             "$uid": "root",
             "常州二院": {
                 "$uid": "hosp",
-                "$id": ["HOSP001"],
+                "$alias": ["HOSP001"],
                 "堡垒机": {
                     "$uid": "bj",
                     "账号": "zhangsan",

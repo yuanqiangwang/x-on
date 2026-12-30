@@ -22,7 +22,7 @@ use crate::snippets::model::{
     new_uid, parse_root, validate_key, Branch, Leaf, Node, ParseReport, PasswordPolicy, PasteMode,
     SecretLeaf, HISTORY_LIMIT, MAX_DEPTH, SNIPPETS_FILE, SNIPPET_FILE_VERSION, V1_BACKUP_FILE,
 };
-use crate::snippets::search::{node_usage_key, SnippetIndex};
+use crate::snippets::search::SnippetIndex;
 use crate::usage::UsageEntry;
 
 pub trait SecretSealer {
@@ -97,7 +97,8 @@ impl JsonSnippetStorage {
     fn write_doc(&self, doc: &StoredDoc) -> Result<(), String> {
         let dir = self.path.parent().ok_or_else(|| "无效的 snippets.json 路径".to_string())?;
         std::fs::create_dir_all(dir).map_err(|_| "无法创建配置目录".to_string())?;
-        let mut usage: Vec<(&String, &UsageEntry)> = doc.usage.iter().collect();
+        let mut usage: Vec<(&String, &UsageEntry)> =
+            doc.usage.iter().filter(|(k, _)| !k.starts_with("p:")).collect();
         usage.sort_by(|a, b| a.0.cmp(b.0));
         let mut usage_map = serde_json::Map::new();
         for (k, v) in usage {
@@ -220,6 +221,10 @@ impl SnippetStorage for JsonSnippetStorage {
         let mut usage = HashMap::new();
         if let Some(u) = root.get("usage").and_then(|v| v.as_object()) {
             for (k, uv) in u {
+                // Legacy path-keyed usage (`p:<path>`) is discarded, never migrated.
+                if k.starts_with("p:") {
+                    continue;
+                }
                 if let Ok(entry) = serde_json::from_value::<UsageEntry>(uv.clone()) {
                     usage.insert(k.clone(), entry);
                 }
@@ -319,13 +324,13 @@ fn ensure_branch_in<'a>(cur: &'a mut Branch, path: &[String]) -> Result<&'a mut 
     Ok(cur)
 }
 
-fn collect_usage_keys(node: &Node, path: &[String], out: &mut Vec<String>) {
-    out.push(node_usage_key(node, path));
+fn collect_usage_uids(node: &Node, out: &mut Vec<String>) {
+    if let Some(uid) = node.uid() {
+        out.push(uid.to_string());
+    }
     if let Node::Branch(b) = node {
-        for (k, child) in &b.children {
-            let mut p = path.to_vec();
-            p.push(k.clone());
-            collect_usage_keys(child, &p, out);
+        for child in b.children.values() {
+            collect_usage_uids(child, out);
         }
     }
 }
@@ -609,12 +614,12 @@ impl Book {
     }
 
     /// Replace a secret leaf value from pre-computed ciphertext (import path);
-    /// optionally update its `$id`. Records old fingerprint when decryptable.
+    /// optionally update its `$alias`. Records old fingerprint when decryptable.
     pub fn replace_secret_enc(
         &mut self,
         path: &[String],
         enc: String,
-        ids: Option<Vec<String>>,
+        aliases: Option<Vec<String>>,
         sealer: &dyn SecretSealer,
         now: i64,
         random: &mut dyn FnMut() -> [u8; 32],
@@ -630,8 +635,8 @@ impl Book {
             s.secret_enc = enc;
             s.pending_enc = None;
             s.pending_since = None;
-            if let Some(ids) = ids {
-                s.ids = ids;
+            if let Some(aliases) = aliases {
+                s.aliases = aliases;
             }
             if touch_modified {
                 s.modified_at = now;
@@ -669,24 +674,7 @@ impl Book {
         }
         let node = p.children.remove(old).unwrap();
         p.children.insert(new.to_string(), node);
-        // Plain leaves use path-based usage keys; move their usage record.
-        if matches!(node_at_ref(&self.root, &{
-            let mut p = parent.to_vec();
-            p.push(new.to_string());
-            p
-        }), Some(Node::Leaf(_))) {
-            let mut old_path = parent.to_vec();
-            old_path.push(old.to_string());
-            let mut new_path = parent.to_vec();
-            new_path.push(new.to_string());
-            let old_key = node_usage_key(&Node::Leaf(Leaf::new(String::new())), &old_path);
-            let new_key = node_usage_key(&Node::Leaf(Leaf::new(String::new())), &new_path);
-            if old_key != new_key {
-                if let Some(u) = self.usage.remove(&old_key) {
-                    self.usage.insert(new_key, u);
-                }
-            }
-        }
+        // Usage is keyed by the node's `$uid`, which stays attached across renames.
         self.rebuild_index();
         Ok(())
     }
@@ -700,7 +688,7 @@ impl Book {
         let p = self.parent_branch_mut(parent)?;
         let removed = p.children.remove(&key[0]).ok_or_else(|| "键不存在".to_string())?;
         let mut keys = Vec::new();
-        collect_usage_keys(&removed, path, &mut keys);
+        collect_usage_uids(&removed, &mut keys);
         for k in keys {
             self.usage.remove(&k);
         }
@@ -831,8 +819,7 @@ impl Book {
         generate_unique_password(&policy.normalized(), rng, key, &avoid)
     }
 
-    /// Record a use against the node's stable usage key (`$uid` for branches /
-    /// secret leaves, path key for plain string leaves).
+    /// Record a use against the node's stable `$uid` (all node kinds carry one).
     /// Persist the password-generation policy attached to a secret leaf.
     pub fn set_secret_policy(&mut self, path: &[String], policy: &PasswordPolicy) -> Result<(), String> {
         let Some(Node::Secret(s)) = node_at_mut(&mut self.root, path) else {
@@ -844,13 +831,13 @@ impl Book {
 
     pub fn record_use(&mut self, path: &[String], now: i64) {
         let Some(node) = node_at_ref(&self.root, path) else { return };
-        let key = node_usage_key(node, path);
+        let Some(key) = node.uid().map(str::to_string) else { return };
         let e = self.usage.entry(key).or_insert(UsageEntry { count: 0, last_used: now });
         e.count = e.count.saturating_add(1);
         e.last_used = now;
     }
 
-    pub fn set_branch_ids(&mut self, path: &[String], ids: &[String]) -> Result<(), String> {
+    pub fn set_branch_aliases(&mut self, path: &[String], aliases: &[String]) -> Result<(), String> {
         let mut cur = &mut self.root;
         for seg in path {
             cur = match cur.children.get_mut(seg) {
@@ -859,19 +846,19 @@ impl Book {
             };
         }
         let mut out = Vec::new();
-        for id in ids {
-            let t = id.trim();
+        for alias in aliases {
+            let t = alias.trim();
             if !t.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(t)) {
                 out.push(t.to_string());
             }
         }
-        cur.ids = out;
+        cur.aliases = out;
         self.rebuild_index();
         Ok(())
     }
 
-    /// Merge/append branch ids (migration helper).
-    pub fn merge_branch_ids(&mut self, path: &[String], ids: &[String]) -> Result<(), String> {
+    /// Merge/append branch aliases (migration helper).
+    pub fn merge_branch_aliases(&mut self, path: &[String], aliases: &[String]) -> Result<(), String> {
         let mut cur = &mut self.root;
         for seg in path {
             cur = match cur.children.get_mut(seg) {
@@ -879,19 +866,19 @@ impl Book {
                 _ => return Err("分支不存在".to_string()),
             };
         }
-        for id in ids {
-            let t = id.trim();
-            if !t.is_empty() && !cur.ids.iter().any(|x| x.eq_ignore_ascii_case(t)) {
-                cur.ids.push(t.to_string());
+        for alias in aliases {
+            let t = alias.trim();
+            if !t.is_empty() && !cur.aliases.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                cur.aliases.push(t.to_string());
             }
         }
         self.rebuild_index();
         Ok(())
     }
 
-    pub fn make_secret_leaf(enc: String, now: i64, ids: Vec<String>) -> SecretLeaf {
+    pub fn make_secret_leaf(enc: String, now: i64, aliases: Vec<String>) -> SecretLeaf {
         let mut s = SecretLeaf::new(enc, now);
-        s.ids = ids;
+        s.aliases = aliases;
         s
     }
 
@@ -971,7 +958,7 @@ mod tests {
         let sealer = XorTestSealer { key: 0x5a, fail: false };
         let mut book = Book::from_doc(StoredDoc::default(), &sealer, &mut LoadReport::default());
         book.ensure_branch_path(&p(&["常州二院", "堡垒机"])).unwrap();
-        book.set_branch_ids(&p(&["常州二院"]), &["HOSP001".into()]).unwrap();
+        book.set_branch_aliases(&p(&["常州二院"]), &["HOSP001".into()]).unwrap();
         book.create_normal_leaf(&p(&["常州二院", "堡垒机", "账号"]), "zhangsan").unwrap();
         book.create_secret_leaf(
             &p(&["常州二院", "堡垒机", "密码"]),
@@ -1075,7 +1062,11 @@ mod tests {
                 },
                 "直接敏感": {"$secret": "ZW5j", "$uid": "sec", "$modifiedAt": 9}
             },
-            "usage": {"sec": {"count": 2, "lastUsed": 10}, "bad": {"nope": 1}}
+            "usage": {
+                "sec": {"count": 2, "lastUsed": 10},
+                "bad": {"nope": 1},
+                "p:好分支\u{1f}账号": {"count": 5, "lastUsed": 7}
+            }
         });
         std::fs::write(&path, serde_json::to_string_pretty(&content).unwrap()).unwrap();
         let storage = JsonSnippetStorage::from_path(path.clone());
@@ -1134,20 +1125,25 @@ mod tests {
     }
 
     #[test]
-    fn rename_and_delete_subtree_update_usage_and_index() {
+    fn normal_leaf_usage_is_by_uid_and_survives_rename() {
         let sealer = XorTestSealer { key: 1, fail: false };
         let mut book = Book::from_doc(StoredDoc::default(), &sealer, &mut LoadReport::default());
         book.ensure_branch_path(&p(&["A", "B"])).unwrap();
         book.create_normal_leaf(&p(&["A", "B", "k1"]), "v").unwrap();
         book.create_secret_leaf(&p(&["A", "B", "k2"]), &PlainSecret::from_str("pw"), &sealer, 1, &mut fixed_key).unwrap();
+        let leaf_uid = book.node_at(&p(&["A", "B", "k1"])).unwrap().uid().unwrap().to_string();
+        assert!(!leaf_uid.is_empty());
+        assert_eq!(leaf_uid.len(), 36);
         book.record_use(&p(&["A", "B", "k1"]), 10);
-        let old_plain_key = crate::snippets::search::plain_usage_key(&p(&["A", "B", "k1"]));
-        assert!(book.usage.contains_key(&old_plain_key));
+        assert!(book.usage.contains_key(&leaf_uid));
+        assert_eq!(book.usage.len(), 1);
+        assert!(book.usage.keys().all(|k| !k.starts_with("p:") && k.len() == 36));
         book.rename_child(&p(&["A", "B"]), "k1", "renamed").unwrap();
         assert!(book.normal_value(&p(&["A", "B", "renamed"])).is_some());
-        let new_plain_key = crate::snippets::search::plain_usage_key(&p(&["A", "B", "renamed"]));
-        assert!(book.usage.contains_key(&new_plain_key));
-        assert!(!book.usage.contains_key(&old_plain_key));
+        assert_eq!(book.node_at(&p(&["A", "B", "renamed"])).unwrap().uid(), Some(leaf_uid.as_str()));
+        // Rename keeps the same uid, so usage/frecency is not lost.
+        assert!(book.usage.contains_key(&leaf_uid));
+        assert_eq!(book.usage[&leaf_uid].count, 1);
         // Reserved / duplicate key validation.
         assert!(book.rename_child(&p(&["A", "B"]), "renamed", "$bad").is_err());
         assert!(book.rename_child(&p(&["A", "B"]), "renamed", "k2").is_err());
@@ -1161,8 +1157,67 @@ mod tests {
         assert_eq!(info.removed_sensitive, 1);
         assert!(book.node_at(&p(&["A"])).is_none());
         assert!(!book.usage.contains_key(&sec_uid));
-        assert!(!book.usage.contains_key(&new_plain_key));
+        assert!(!book.usage.contains_key(&leaf_uid));
         assert!(book.index.get(&p(&["A"])).is_none());
+    }
+
+    #[test]
+    fn legacy_nodes_get_uid_on_load_saved_back_and_path_usage_dropped() {
+        let dir = temp_dir("legacy-uid");
+        let path = dir.join("snippets.json");
+        let content = json!({
+            "version": 2,
+            "root": {
+                "分支": {
+                    "旧普通叶": "legacy-value",
+                    "带覆盖": {"$value": "obj-value", "$paste": "replace"},
+                    "密码": {"$secret": "ZW5j", "$modifiedAt": 1},
+                    "子分支": {}
+                }
+            },
+            "usage": {
+                "p:分支\u{1f}旧普通叶": {"count": 9, "lastUsed": 7}
+            }
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&content).unwrap()).unwrap();
+        let storage = JsonSnippetStorage::from_path(path.clone());
+        let sealer = XorTestSealer { key: 0x5a, fail: false };
+        let (book, report) = Book::load(&storage, &sealer);
+        assert!(!report.has_problems(), "{:?}", report.errors);
+        // Legacy path-keyed usage is dropped without migration.
+        assert!(book.usage.is_empty(), "{:?}", book.usage);
+        let root_uid = book.root.uid.clone();
+        let branch_uid = book.branch_at(&p(&["分支"])).unwrap().uid.clone();
+        let leaf_uid = book.node_at(&p(&["分支", "旧普通叶"])).unwrap().uid().unwrap().to_string();
+        let covered_uid = book.node_at(&p(&["分支", "带覆盖"])).unwrap().uid().unwrap().to_string();
+        let secret_uid = book.secret_at(&p(&["分支", "密码"])).unwrap().uid.clone();
+        let sub_uid = book.branch_at(&p(&["分支", "子分支"])).unwrap().uid.clone();
+        let uids = [root_uid.as_str(), branch_uid.as_str(), leaf_uid.as_str(), covered_uid.as_str(), secret_uid.as_str(), sub_uid.as_str()];
+        assert!(uids.iter().all(|u| u.len() == 36));
+        let unique: std::collections::HashSet<&str> = uids.into_iter().collect();
+        assert_eq!(unique.len(), uids.len(), "generated uids must be unique");
+
+        book.save(&storage).unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let b = &saved["root"]["分支"];
+        assert_eq!(saved["root"]["$uid"], root_uid);
+        assert_eq!(b["$uid"], branch_uid);
+        assert_eq!(b["旧普通叶"]["$uid"], leaf_uid);
+        assert_eq!(b["旧普通叶"]["$value"], "legacy-value");
+        assert_eq!(b["带覆盖"]["$uid"], covered_uid);
+        assert_eq!(b["带覆盖"]["$value"], "obj-value");
+        assert_eq!(b["带覆盖"]["$paste"], "replace");
+        assert_eq!(b["密码"]["$uid"], secret_uid);
+        assert_eq!(b["子分支"]["$uid"], sub_uid);
+        assert!(saved["usage"].as_object().unwrap().is_empty());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("p:"));
+
+        // Reload keeps the written uids stable.
+        let (book2, _) = Book::load(&storage, &sealer);
+        assert_eq!(book2.root.uid, root_uid);
+        assert_eq!(book2.node_at(&p(&["分支", "旧普通叶"])).unwrap().uid(), Some(leaf_uid.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
