@@ -2,9 +2,9 @@
 
 Windows 应用启动器，支持拼音搜索。
 
-Rust + Win32 API 实现，无 WebView，无 Node 运行时。单个 exe，约 2.74 MB。
+Rust + Win32 API 实现
 
-按下 `Alt + Space` 唤出，输入拼音或字母，回车启动。输入 `jsq` 打开「计算器」，输入 `wx` 打开「微信」。
+默认按下 `Alt + Space` 唤出。
 
 ## 功能
 
@@ -65,7 +65,6 @@ Rust + Win32 API 实现，无 WebView，无 Node 运行时。单个 exe，约 2.
 
 详细说明见[片段库使用手册](docs/snippets-manual.md)。
 
-不要把真实密码交给外部 AI 或在线服务转换导入模板。导入完成后删除模板文件。
 
 ## 构建
 
@@ -95,39 +94,6 @@ Windows 11，Intel Core Ultra 7 255H，200% DPI，外部轮询口径：
 
 基准脚本见 `benchmarks/bench.ps1`。
 
-## 配置
-
-`%APPDATA%\com.xon.launcher\settings.json`，支持注释。多数项修改后热生效，`accelerator` 需重启。
-
-```jsonc
-{
-  "accelerator": "Alt+Space",
-  "autostart": false,
-  "font": "",
-  "resultRows": 6,
-  "sources": {
-    "startMenu": true,
-    "portable": false,
-    "system": false,
-    "store": false,
-    "path": false
-  },
-  "theme": "auto",
-  "material": "opaque",
-  "snippets_enabled": false,
-  "snippet_paste_default": "append"
-}
-```
-
-便携应用清单在同目录 `apps.json`，也可用托盘菜单添加。
-
-## 结构
-
-- `core/` —— 拼音匹配、索引、配置、主题、片段库逻辑，不依赖窗口
-- `src-native/` —— Win32 窗口、渲染、托盘、菜单、剪贴板、DPAPI
-- `docs/` —— ADR、路线图、片段库手册
-- `benchmarks/` —— 基准脚本与结果
-
 ## 许可
 
-MIT。交流：[LINUX DO](https://linux.do)
+本项目基于 [MIT License](LICENSE) 开源。交流：[LINUX DO](https://linux.do)
