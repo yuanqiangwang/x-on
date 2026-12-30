@@ -343,7 +343,7 @@ pub(crate) fn pen_for(color: COLORREF, width_px: f32) -> HPEN {
 }
 
 /// Hairline / highlight physical thickness: 1px at 100%, scales with DPI (min 1px).
-pub(crate) fn edge_thickness_px(dpi: f32) -> i32 {
+fn edge_thickness_px(dpi: f32) -> i32 {
     (dpi / 96.0).round().max(1.0) as i32
 }
 
@@ -375,7 +375,7 @@ fn point_in_round_rect_box(x: f32, y: f32, l: f32, t: f32, r: f32, b: f32, radiu
 
 /// Coverage (0..1) of one physical pixel inside the inner-edge hairline ring:
 /// inside the DWM outer rounded rect and outside the inset inner rounded rect.
-pub(crate) fn hairline_ring_coverage(
+fn hairline_ring_coverage(
     sx: f32,
     sy: f32,
     pw: f32,
@@ -408,7 +408,7 @@ pub(crate) fn hairline_ring_coverage(
 
 /// Horizontal fade of the top inner highlight: smoothstep from 0 at each end to 1
 /// in the middle, fading over `fade_ratio` of the total span per side.
-pub(crate) fn highlight_fade_factor(x_center: f32, width: f32, fade_ratio: f32) -> f32 {
+fn highlight_fade_factor(x_center: f32, width: f32, fade_ratio: f32) -> f32 {
     if width <= 0.0 {
         return 0.0;
     }
@@ -423,7 +423,7 @@ pub(crate) fn highlight_fade_factor(x_center: f32, width: f32, fade_ratio: f32) 
 /// Deterministic premultiplied two-tone grain tile (little-endian `0xAARRGGBB`).
 /// Per-pixel alpha is uniform on `0..2*a_mean` (mean = token alpha); half light, half dark
 /// speckles so tiling is statistically seamless and anchored to window origin (no shimmer).
-pub(crate) fn generate_noise_pixels(tokens: &FinishTokens, acrylic: bool, n: i32) -> Vec<u32> {
+fn generate_noise_pixels(tokens: &FinishTokens, acrylic: bool, n: i32) -> Vec<u32> {
     let light = tokens.noise_light(acrylic);
     let dark = tokens.noise_dark(acrylic);
     let mut out = vec![0u32; (n.max(0) as usize) * (n.max(0) as usize)];
@@ -762,12 +762,6 @@ impl Renderer {
     }
 
     /// Release the offscreen bitmap target while hidden to keep idle commit low.
-    /// Last presented premultiplied frame (test/review capture only).
-    #[cfg(test)]
-    pub(crate) fn ulw_frame(&self) -> &[u32] {
-        unsafe { std::slice::from_raw_parts(self.ulw_bits as *const u32, (self.ulw_w * self.ulw_h) as usize) }
-    }
-
     pub fn release_buffer(&mut self) {
         self.target = None;
         self.overlay_target = None;
@@ -1852,7 +1846,7 @@ mod tests {
             colors.bg = [7.0/255.0, 16.0/255.0, 24.0/255.0, 1.0];
             let mut r = Renderer::new(hwnd, 96.0, "Microsoft YaHei", colors).expect("renderer");
             r.set_material_mode(true, true);
-            r.set_finish(FinishTokens::off());
+            r.set_finish(no_finish_tokens(ThemeMode::Dark));
             let edit = crate::edit::EditBuffer::new();
             let footer = xon_core::view::FooterView::default();
             r.render(hwnd, &edit, &[], false, &footer, &HashMap::new(), None, &|_| 255, PresentParams { window_alpha: 255, dst_pos: None }).unwrap();
@@ -2112,11 +2106,11 @@ mod tests {
                     let rows = review_rows();
                     let pp = PresentParams { window_alpha: 255, dst_pos: None };
 
-                    r.set_finish(FinishTokens::off());
+                    r.set_finish(no_finish_tokens(mode));
                     r.render(hwnd, &edit, &rows, true, &footer, &HashMap::new(), None, &|_| 255, pp).unwrap();
                     let off = read_ulw(&r);
 
-                    let tokens = xon_core::finish::resolve_finish(&app, xon_core::finish::FinishTier::Balanced);
+                    let tokens = xon_core::finish::resolve_finish(&app);
                     // Full composition (hairline + highlight + noise).
                     r.set_finish(tokens);
                     r.render(hwnd, &edit, &rows, true, &footer, &HashMap::new(), None, &|_| 255, pp).unwrap();
@@ -2169,7 +2163,22 @@ mod tests {
         }
     }
 
-    /// Deterministic 5-row scene (query + subtitles + avatars + first row selected) shared by tests/review capture.
+    /// Tokens with all finish alphas zeroed, for pre-finish baseline comparisons in tests.
+    fn no_finish_tokens(mode: ThemeMode) -> FinishTokens {
+        FinishTokens {
+            hairline_alpha: 0.0,
+            hairline_alpha_acrylic: 0.0,
+            highlight_alpha: 0.0,
+            highlight_alpha_acrylic: 0.0,
+            noise_light_alpha: 0.0,
+            noise_light_alpha_acrylic: 0.0,
+            noise_dark_alpha: 0.0,
+            noise_dark_alpha_acrylic: 0.0,
+            ..default_finish(mode)
+        }
+    }
+
+    /// Deterministic 5-row scene (query + subtitles + avatars + first row selected) for tests.
     fn review_rows() -> Vec<ViewRow> {
         let items = [
             ("微信", "WeChat · 社交通讯", "微"),

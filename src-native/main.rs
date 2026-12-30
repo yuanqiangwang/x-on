@@ -7,8 +7,6 @@ mod emoji_assets;
 mod material;
 mod menu;
 mod render;
-#[cfg(test)]
-mod review_capture;
 mod snipform;
 mod text;
 mod tray;
@@ -296,8 +294,6 @@ struct App {
     preview_material: Option<MaterialPref>,
     applied_material: MaterialPref,
     applied_fallback_reason: Option<&'static str>,
-    /// Trial finish tier from `XON_FINISH_TIER` (provisional default `balanced`, not finalized).
-    finish_tier: xon_core::finish::FinishTier,
     /// Committed Acrylic opacity from settings.json (`None` = auto theme default).
     committed_opacity: Option<f32>,
     /// Live ←/→ preview opacity while the Acrylic row is selected (never written to disk).
@@ -378,7 +374,6 @@ impl App {
             preview_material: None,
             applied_material: MaterialPref::Opaque,
             applied_fallback_reason: None,
-            finish_tier: xon_core::finish::FinishTier::from_env(),
             committed_opacity,
             preview_opacity: None,
             applied_opacity: 0.0,
@@ -2280,7 +2275,7 @@ impl App {
         };
         if let Some(r) = self.renderer.as_mut() {
             r.set_material_mode(mat_acrylic, dark_theme);
-            r.set_finish(xon_core::finish::resolve_finish(&self.theme_module.appearance(), self.finish_tier));
+            r.set_finish(xon_core::finish::resolve_finish(&self.theme_module.appearance()));
             r.set_acrylic_opacity(self.preview_opacity, self.committed_opacity);
             r.set_input_masked(input_masked);
             r.set_placeholder(placeholder);
