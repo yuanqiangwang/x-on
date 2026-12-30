@@ -33,6 +33,13 @@ roadmap 已整体作废，原文保留在 Git 历史中；其中仍成立的取�
    0.98）、步进（现 0.02，评估改 0.01）；同步更新配置模板、测试与 ADR 0003 第 2 条。
 2. **测试钩子隔离评估**：`XON_TEST_HOOKS` 门控的钩子（IME、材质回退、DPI、互斥体/窗口标题/配置目录覆盖、
    剪贴板清空延时 `XON_CLIP_CLEAR_MS`、`XON_SKIP_AUTOSTART`）仍在 release 代码里。正式发布前决定是否隔离到 Cargo feature；未定，不阻塞日常使用。
+3. **观感精修定版（发丝线 / 内高光 / 噪点）**：三项已在自有预乘 alpha 绘制层落地，
+   参数进主题令牌（`core/src/finish.rs` + `Palette.finish`，微透材质单独校准有效 alpha），
+   不改窗口尺寸/圆角/DWM 阴影/命中测试；噪点 tile 预生成缓存、隐藏时释放、只叠背景层，
+   不叠文字与图标。现处三档试用阶段：`XON_FINISH_TIER=conservative|balanced|strong`
+   切换（`off` 仅用于基线对比），默认暂为 `balanced` **未定版**。待作者按截图矩阵
+   （`target/review_visual/`）挑档后：定版默认参数、删除 `XON_FINISH_TIER` 钩子、把有效值并入
+   ADR 0003。阴影层次本轮明确不做。
 
 ## 三、下一步候选（顺序未定，二选一先行）
 
