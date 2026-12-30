@@ -83,11 +83,15 @@ use edit::EditBuffer;
 use xon_core::config::{MaterialPref, ACRYLIC_OPACITY_MAX, ACRYLIC_OPACITY_MIN, ACRYLIC_OPACITY_STEP};
 use xon_core::layout::{self, logical_height, CHROME_H, INPUT_RIGHT, INPUT_X};
 use xon_core::slash::CommandAction;
+use xon_core::snippets::breadcrumb;
 use xon_core::snippets::generator::zeroize_string;
-use xon_core::snippets::model::{is_allowed_address, SnippetKind};
-use xon_core::snippets::{Book, JsonSnippetStorage, PlainSecret, Snippet};
-use xon_core::view::{derive_view, SnippetContext, ViewAction as RowAction, ViewParams, ViewState};
-use snipform::{FormField, FormState};
+use xon_core::snippets::import::ImportValue;
+use xon_core::snippets::model::{is_allowed_address, validate_key, Node, NodeKind, MAX_DEPTH};
+use xon_core::snippets::search::SnippetFilter;
+use xon_core::snippets::session::{resolve_restore, RestoreState};
+use xon_core::snippets::{Book, JsonSnippetStorage, PlainSecret};
+use xon_core::view::{derive_view, SnippetContext, SnippetRef, ViewAction as RowAction, ViewParams, ViewState};
+use snipform::{FormField, FormMode, FormState};
 use render::Renderer;
 use tray::{MenuItem, Tray};
 
@@ -299,6 +303,9 @@ struct App {
 
     // Snippet library (loaded only when settings.json enables snippets_enabled).
     snippet_book: Option<Book>,
+    snip_path: Vec<String>,
+    snip_filter: SnippetFilter,
+    snip_restore: Option<RestoreState>,
     form: Option<FormState>,
     form_return_query: String,
     paste_target: Option<clipboard::PasteTarget>,
@@ -372,6 +379,9 @@ impl App {
             last_cursor: None,
             icon_fade: HashMap::new(),
             snippet_book: None,
+            snip_path: Vec::new(),
+            snip_filter: SnippetFilter::All,
+            snip_restore: None,
             form: None,
             form_return_query: String::new(),
             paste_target: None,
@@ -391,7 +401,35 @@ impl App {
         let storage = JsonSnippetStorage::new(&self.dir);
         let sealer = dpapi::DpapiSealer;
         let (book, report) = Book::load(&storage, &sealer);
-        let entries = book.entries.len();
+        if report.migration_failed {
+            let e = report.fatal.as_deref().unwrap_or("v1 迁移失败");
+            self.trace("snippet_migrate_v1_failed", &e.replace('"', "'"));
+            self.notify_user("xon", &format!("片段库 v1 迁移失败（已禁用片段库，旧文件未改动）：{e}"));
+            return;
+        }
+        if report.migrated_v1 {
+            let summary = report.migration.as_ref().map(|m| m.summary()).unwrap_or_default();
+            match storage.save_after_v1_migration(&book.to_doc()) {
+                Ok(()) => {
+                    self.trace("snippet_migrate_v1", &format!("ok=1 {summary}"));
+                    self.notify_user(
+                        "xon",
+                        &format!("已从 v1 迁移片段库：{summary}。旧文件保留为 snippets.v1.bak.json"),
+                    );
+                }
+                Err(e) => {
+                    self.trace("snippet_migrate_v1_failed", &format!("save_err={}", e.replace('"', "'")));
+                    self.notify_user("xon", &format!("片段库 v1 迁移保存失败（旧文件未改动，已禁用片段库）：{e}"));
+                    return;
+                }
+            }
+        }
+        if let Some(err) = &report.unsupported {
+            self.trace("snippet_load_unsupported", &err.replace('"', "'"));
+            self.notify_user("xon", err);
+            return;
+        }
+        let count = book.index.entries.len();
         let pending = book.pending_count();
         let errors = report.errors.len();
         let key_err = report.key_error.is_some() as u8;
@@ -399,7 +437,7 @@ impl App {
         self.trace(
             "snippet_load",
             &format!(
-                "enabled=1 entries={entries} skipped={} errors={errors} fatal={fatal} key_error={key_err} pending={pending}",
+                "enabled=1 nodes={count} skipped={} errors={errors} fatal={fatal} key_error={key_err} pending={pending}",
                 report.skipped
             ),
         );
@@ -408,6 +446,9 @@ impl App {
         }
         if let Some(err) = report.key_error.as_ref().or(report.fatal.as_ref()) {
             self.trace("snippet_load_warn", &err.replace('"', "'"));
+            if report.fatal.is_some() {
+                self.notify_user("xon", err);
+            }
         }
         self.snippet_book = Some(book);
     }
@@ -417,6 +458,9 @@ impl App {
             self.edit.reset();
         }
         self.snippet_book = None;
+        self.snip_path.clear();
+        self.snip_filter = SnippetFilter::All;
+        self.snip_restore = None;
         self.paste_target = None;
     }
 
@@ -460,21 +504,21 @@ impl App {
         Ok(seq)
     }
 
-    fn snippet_secret(&self, id: &str, pending: bool) -> Result<PlainSecret, String> {
+    fn snippet_secret(&self, path: &[String], pending: bool) -> Result<PlainSecret, String> {
         let book = self.snippet_book.as_ref().ok_or_else(|| "片段库未启用".to_string())?;
         let sealer = dpapi::DpapiSealer;
         if pending {
-            book.decrypt_pending(id, &sealer)
+            book.decrypt_pending(path, &sealer)
         } else {
-            book.decrypt_password(id, &sealer)
+            book.decrypt_value(path, &sealer)
         }
     }
 
-    fn record_snippet_use(&mut self, id: &str) {
+    fn record_snippet_use(&mut self, path: &[String]) {
         let dir = self.dir.clone();
         let err = {
             let Some(book) = self.snippet_book.as_mut() else { return };
-            book.record_use(id, xon_core::usage::now_ms());
+            book.record_use(path, xon_core::usage::now_ms());
             book.save(&JsonSnippetStorage::new(&dir)).err()
         };
         if let Some(e) = err {
@@ -531,128 +575,101 @@ impl App {
         }
     }
 
-    fn snippet_default_action(&mut self, hwnd: HWND, id: &str) {
-        let Some(s) = self.snippet_book.as_ref().and_then(|b| b.find(id)).cloned() else {
-            return;
-        };
-        if s.is_sensitive() {
-            if !s.account.trim().is_empty() {
-                let acct = s.account.clone();
-                if self.deliver_snippet_value(hwnd, &acct, true, false, "account") {
-                    self.record_snippet_use(id);
-                }
-            } else {
-                match self.snippet_secret(id, false) {
-                    Ok(sec) => {
-                        let ok = match sec.as_str() {
-                            Ok(t) => self.deliver_snippet_value(hwnd, t, true, false, "secret_value"),
-                            Err(e) => {
-                                self.notify_user("xon", &e);
-                                false
-                            }
-                        };
-                        if ok {
-                            self.record_snippet_use(id);
-                        }
-                    }
-                    Err(e) => self.notify_user("xon", &format!("敏感条目不可用：{e}")),
-                }
-            }
-        } else {
-            let text = if !s.body.is_empty() { s.body.clone() } else { s.account.clone() };
-            if text.is_empty() {
-                self.notify_user("xon", "片段为空");
-                return;
-            }
-            if self.deliver_snippet_value(hwnd, &text, true, false, "body") {
-                self.record_snippet_use(id);
-            }
+    fn snippet_enter_action(&mut self, hwnd: HWND, sref: &SnippetRef) {
+        match sref.kind {
+            NodeKind::Branch => self.enter_snippet_branch(hwnd, sref.path.clone()),
+            NodeKind::Normal | NodeKind::Secret => self.snippet_paste_action(hwnd, &sref.path, sref.kind),
         }
     }
 
-    fn snippet_shift_action(&mut self, hwnd: HWND, id: &str) {
-        let Some(s) = self.snippet_book.as_ref().and_then(|b| b.find(id)).cloned() else {
-            return;
-        };
-        if s.is_sensitive() {
-            match self.snippet_secret(id, false) {
-                Ok(sec) => {
-                    // Paired entry (account present): write password into target.
-                    // Single-value entry: copy to clipboard only (never blind-paste).
-                    let input_mode = !s.account.trim().is_empty();
-                    let ok = match sec.as_str() {
-                        Ok(t) => self.deliver_snippet_value(hwnd, t, input_mode, true, "password"),
-                        Err(e) => {
-                            self.notify_user("xon", &e);
-                            false
-                        }
-                    };
-                    if ok {
-                        self.record_snippet_use(id);
-                    }
-                }
-                Err(e) => self.notify_user("xon", &format!("敏感条目不可用：{e}")),
-            }
-        } else {
-            let text = if !s.body.is_empty() { s.body.clone() } else { s.account.clone() };
-            if text.is_empty() {
-                self.notify_user("xon", "片段为空");
-                return;
-            }
-            if self.deliver_snippet_value(hwnd, &text, false, true, "copy_body") {
-                self.record_snippet_use(id);
-            }
-        }
-    }
-
-    fn snippet_copy_account(&mut self, hwnd: HWND, id: &str) {
-        let Some(s) = self.snippet_book.as_ref().and_then(|b| b.find(id)).cloned() else { return };
-        let text = s.account.clone();
-        if text.trim().is_empty() {
-            self.notify_user("xon", "该片段没有账号");
+    fn enter_snippet_branch(&mut self, hwnd: HWND, path: Vec<String>) {
+        if self.snippet_book.as_ref().is_none_or(|b| b.branch_at(&path).is_none()) {
+            self.recompute(hwnd);
             return;
         }
-        if self.deliver_snippet_value(hwnd, &text, false, false, "copy_account") {
-            self.record_snippet_use(id);
-        }
+        let scope_filter = xon_core::view::parse_snippet_scope(&self.query_string()).map(|(f, _)| f);
+        let next_filter = scope_filter.unwrap_or_else(|| {
+            if self.snip_path.is_empty() { SnippetFilter::All } else { self.snip_filter }
+        });
+        self.snip_path = path;
+        self.snip_filter = next_filter;
+        self.snip_restore = None;
+        self.edit.reset();
+        self.browsing = false;
+        self.selected = 0;
+        self.hover_row = None;
+        self.recompute(hwnd);
     }
 
-    fn snippet_copy_password(&mut self, hwnd: HWND, id: &str) {
-        match self.snippet_secret(id, false) {
-            Ok(sec) => {
-                let ok = match sec.as_str() {
-                    Ok(t) => self.deliver_snippet_value(hwnd, t, false, false, "copy_password"),
+    fn snippet_paste_action(&mut self, hwnd: HWND, path: &[String], kind: NodeKind) {
+        let (text, diag) = match kind {
+            NodeKind::Normal => {
+                let Some(v) = self.snippet_book.as_ref().and_then(|b| b.normal_value(path)) else {
+                    self.notify_user("xon", "片段不存在");
+                    return;
+                };
+                (v.to_string(), "normal")
+            }
+            NodeKind::Secret => match self.snippet_secret(path, false) {
+                Ok(sec) => match sec.as_str() {
+                    Ok(t) => (t.to_string(), "secret"),
                     Err(e) => {
                         self.notify_user("xon", &e);
-                        false
+                        return;
                     }
-                };
-                if ok {
-                    self.record_snippet_use(id);
+                },
+                Err(e) => {
+                    self.notify_user("xon", &format!("敏感条目不可用：{e}"));
+                    return;
                 }
+            },
+            NodeKind::Branch => return,
+        };
+        if self.deliver_snippet_value(hwnd, &text, true, false, diag) {
+            self.record_snippet_use(path);
+            if !path.is_empty() {
+                let parent = &path[..path.len() - 1];
+                let key = &path[path.len() - 1];
+                self.snip_restore = Some(RestoreState::record(parent, key, xon_core::usage::now_ms()));
             }
-            Err(e) => self.notify_user("xon", &format!("敏感条目不可用：{e}")),
         }
     }
 
-    fn snippet_copy_body(&mut self, hwnd: HWND, id: &str) {
-        let Some(s) = self.snippet_book.as_ref().and_then(|b| b.find(id)).cloned() else { return };
-        let text = if !s.body.is_empty() { s.body.clone() } else { s.account.clone() };
-        if text.is_empty() {
-            self.notify_user("xon", "片段为空");
-            return;
-        }
-        if self.deliver_snippet_value(hwnd, &text, false, false, "copy_body") {
-            self.record_snippet_use(id);
+    fn snippet_copy_action(&mut self, hwnd: HWND, path: &[String], kind: NodeKind, hide_after: bool) {
+        let (text, diag) = match kind {
+            NodeKind::Normal => {
+                let Some(v) = self.snippet_book.as_ref().and_then(|b| b.normal_value(path)) else {
+                    self.notify_user("xon", "片段不存在");
+                    return;
+                };
+                (v.to_string(), "copy_normal")
+            }
+            NodeKind::Secret => match self.snippet_secret(path, false) {
+                Ok(sec) => match sec.as_str() {
+                    Ok(t) => (t.to_string(), "copy_secret"),
+                    Err(e) => {
+                        self.notify_user("xon", &e);
+                        return;
+                    }
+                },
+                Err(e) => {
+                    self.notify_user("xon", &format!("敏感条目不可用：{e}"));
+                    return;
+                }
+            },
+            NodeKind::Branch => return,
+        };
+        if self.deliver_snippet_value(hwnd, &text, false, hide_after, diag) {
+            self.record_snippet_use(path);
         }
     }
 
-    fn snippet_open_address(&mut self, hwnd: HWND, id: &str) {
+    fn snippet_open_address(&mut self, hwnd: HWND, path: &[String]) {
         let Some(addr) = self
             .snippet_book
             .as_ref()
-            .and_then(|b| b.find(id))
-            .map(|s| s.address.trim().to_string())
+            .and_then(|b| b.normal_value(path))
+            .map(|v| v.trim().to_string())
         else {
             return;
         };
@@ -671,24 +688,64 @@ impl App {
         let _ = hwnd;
     }
 
-    fn snippet_delete(&mut self, hwnd: HWND, id: &str) {
-        if !tray::confirm_yes_no("删除片段", "确定删除该片段？此操作不可恢复。") {
+    fn snippet_generate_new_password(&mut self, hwnd: HWND, path: &[String]) {
+        self.open_form_edit_leaf(hwnd, path);
+        if self.form.is_some() {
+            self.generate_pending(hwnd);
+        }
+    }
+
+    fn form_touches_mode(mode: &FormMode, path: &[String]) -> bool {
+        match mode {
+            FormMode::New { parent } | FormMode::Rename { parent, .. } => parent.starts_with(path),
+            FormMode::EditLeaf { path: p } => p.starts_with(path),
+        }
+    }
+
+    fn snippet_delete(&mut self, hwnd: HWND, path: &[String]) {
+        let Some(node) = self.snippet_book.as_ref().and_then(|b| b.node_at(path)) else { return };
+        let name = path.last().cloned().unwrap_or_default();
+        let descendants = node.descendant_count();
+        let msg = if node.is_branch() && descendants > 0 {
+            format!("确定删除分支「{name}」及其下 {descendants} 个子节点？此操作不可恢复。")
+        } else {
+            format!("确定删除「{name}」？此操作不可恢复。")
+        };
+        if !tray::confirm_yes_no("删除片段", &msg) {
             return;
         }
         let dir = self.dir.clone();
-        let (removed, err) = {
+        let (info, err) = {
             let Some(book) = self.snippet_book.as_mut() else { return };
-            let removed = book.delete(id);
-            let err = book.save(&JsonSnippetStorage::new(&dir)).err();
-            (removed, err)
+            match book.delete_node(path) {
+                Ok(info) => {
+                    let err = book.save(&JsonSnippetStorage::new(&dir)).err();
+                    (Some(info), err)
+                }
+                Err(e) => (None, Some(e)),
+            }
         };
         if let Some(e) = err {
-            self.notify_user("xon", &format!("保存失败：{e}"));
+            self.notify_user("xon", &format!("删除失败：{e}"));
+            return;
         }
-        if self.form.as_ref().and_then(|f| f.id.as_deref()) == Some(id) {
+        if self.form.as_ref().is_some_and(|f| Self::form_touches_mode(&f.mode, path)) {
             self.form = None;
+            self.edit.reset();
         }
-        self.trace("snippet_delete", &format!("removed={}", removed as u8));
+        if self.snip_path.starts_with(path) {
+            let keep = path.len().saturating_sub(1);
+            self.snip_path.truncate(keep);
+            self.selected = 0;
+        }
+        self.trace(
+            "snippet_delete",
+            &format!(
+                "removed_nodes={} removed_sensitive={}",
+                info.as_ref().map(|i| i.removed_nodes).unwrap_or(0),
+                info.as_ref().map(|i| i.removed_sensitive).unwrap_or(0)
+            ),
+        );
         self.recompute(hwnd);
     }
 
@@ -710,8 +767,21 @@ impl App {
         let active = form0.active;
         let editing = form0.editing;
         let status = form0.status.clone();
-        let id = form0.id.clone();
-        let name = form0.name.trim().to_string();
+        let header = match &form0.mode {
+            FormMode::New { parent } => {
+                if parent.is_empty() {
+                    "新建键值 · 根层".to_string()
+                } else {
+                    format!("新建键值 · {}", breadcrumb(parent))
+                }
+            }
+            FormMode::Rename { parent, old_key } => {
+                let mut full = parent.clone();
+                full.push(old_key.clone());
+                format!("重命名 · {}", breadcrumb(&full))
+            }
+            FormMode::EditLeaf { path } => format!("编辑 · {}", breadcrumb(path)),
+        };
         let mut rows: Vec<xon_core::view::ViewRow> = Vec::with_capacity(display_rows.len() + 1);
         for (i, fr) in display_rows.iter().enumerate() {
             rows.push(xon_core::view::ViewRow {
@@ -741,11 +811,6 @@ impl App {
             });
         }
         if !editing {
-            let header = match (&id, name.as_str()) {
-                (Some(_), "") => "片段编辑 · 未命名".to_string(),
-                (Some(_), n) => format!("片段编辑 · {n}"),
-                (None, _) => "新建片段".to_string(),
-            };
             self.edit.reset();
             self.edit.insert_str(&header);
         }
@@ -791,31 +856,68 @@ impl App {
         }
     }
 
-    fn open_form_for_edit(&mut self, hwnd: HWND, id: &str) {
+    fn open_form_edit_leaf(&mut self, hwnd: HWND, path: &[String]) {
         if self.snippet_book.is_none() {
             self.notify_user("xon", "片段库未启用");
             return;
         }
-        let Some(s) = self.snippet_book.as_ref().and_then(|b| b.find(id)).cloned() else {
-            self.notify_user("xon", "片段不存在");
+        let info = {
+            let Some(book) = self.snippet_book.as_ref() else { return };
+            let Some(node) = book.node_at(path) else {
+                self.notify_user("xon", "片段不存在");
+                return;
+            };
+            let key = path.last().cloned().unwrap_or_default();
+            match node {
+                Node::Leaf(v) => Some((key, false, Some(v.clone()), false, xon_core::snippets::PasswordPolicy::default())),
+                Node::Secret(s) => Some((key, true, None, s.pending_enc.is_some(), s.policy.clone())),
+                Node::Branch(_) => None,
+            }
+        };
+        let Some((key, is_secret, value, has_pending, policy)) = info else {
+            self.notify_user("xon", "分支没有可编辑的值");
             return;
         };
         self.form_return_query = self.query_string();
-        self.form = Some(FormState::from_snippet(&s));
+        self.form = Some(FormState::edit_leaf(path.to_vec(), &key, is_secret, value.as_deref(), has_pending, policy));
         self.edit.reset();
-        self.trace("snippet_form_open", "mode=edit");
+        self.trace("snippet_form_open", "mode=edit_leaf");
         self.refresh_form_view(hwnd);
     }
 
-    fn open_form_new(&mut self, hwnd: HWND) {
+    fn open_form_new(&mut self, hwnd: HWND, parent: Vec<String>) {
         if self.snippet_book.is_none() {
             self.notify_user("xon", "片段库未启用");
             return;
         }
+        if self.snippet_book.as_ref().and_then(|b| b.branch_at(&parent)).is_none() {
+            self.notify_user("xon", "当前分支不存在");
+            return;
+        }
+        if parent.len() + 1 > MAX_DEPTH {
+            self.notify_user("xon", &format!("超过最大深度 {MAX_DEPTH} 层"));
+            return;
+        }
         self.form_return_query = self.query_string();
-        self.form = Some(FormState::new(SnippetKind::Normal));
+        self.form = Some(FormState::new(parent));
         self.edit.reset();
         self.trace("snippet_form_open", "mode=new");
+        self.refresh_form_view(hwnd);
+    }
+
+    fn open_form_rename(&mut self, hwnd: HWND, parent: Vec<String>, old_key: &str) {
+        if self.snippet_book.is_none() {
+            self.notify_user("xon", "片段库未启用");
+            return;
+        }
+        if self.snippet_book.as_ref().and_then(|b| b.branch_at(&parent)).is_none() {
+            self.notify_user("xon", "父分支不存在");
+            return;
+        }
+        self.form_return_query = self.query_string();
+        self.form = Some(FormState::rename(parent, old_key));
+        self.edit.reset();
+        self.trace("snippet_form_open", "mode=rename");
         self.refresh_form_view(hwnd);
     }
 
@@ -836,18 +938,22 @@ impl App {
     }
 
     fn begin_form_edit(&mut self, hwnd: HWND, field: FormField) {
-        let Some(form) = self.form.as_mut() else { return };
-        form.editing = true;
-        form.editing_field = Some(field);
-        let text = form.field_text(field);
+        let (text, secret_field) = {
+            let Some(form) = self.form.as_mut() else { return };
+            form.editing = true;
+            form.editing_field = Some(field);
+            let secret_field = form.is_secret && field == FormField::Value;
+            let text = if secret_field { String::new() } else { form.field_text(field) };
+            (text, secret_field)
+        };
         self.edit.reset();
-        if field != FormField::Password {
+        if !text.is_empty() {
             self.edit.insert_str(&text);
         }
-        if field == FormField::Password {
-            self.trace("snippet_form_edit", "field=password redacted=1");
+        if secret_field {
+            self.trace("snippet_form_edit", "field=secret redacted=1");
         } else {
-            self.trace("snippet_form_edit", "field=text");
+            self.trace("snippet_form_edit", &format!("field={field:?}"));
         }
         self.refresh_form_view(hwnd);
     }
@@ -900,8 +1006,8 @@ impl App {
                     }
                     x if x == VK_C.0 as u32 => {
                         let s = self.edit.selected_string();
-                        let is_pw = self.form.as_ref().and_then(|f| f.editing_field) == Some(FormField::Password);
-                        if !s.is_empty() && !is_pw {
+                        let secret = self.form.as_ref().is_some_and(|f| f.is_secret_input());
+                        if !s.is_empty() && !secret {
                             let _ = self.write_snippet_clipboard(hwnd, &s);
                             self.draw(hwnd);
                         }
@@ -960,12 +1066,7 @@ impl App {
         match field {
             FormField::Kind => {
                 if let Some(f) = self.form.as_mut() {
-                    f.kind = if f.kind == SnippetKind::Sensitive {
-                        SnippetKind::Normal
-                    } else {
-                        SnippetKind::Sensitive
-                    };
-                    f.status = None;
+                    f.toggle_kind();
                 }
                 self.refresh_form_view(hwnd);
             }
@@ -989,20 +1090,8 @@ impl App {
         }
     }
 
-    fn save_form_impl(&mut self, hwnd: HWND, apply_manual_password: bool, close_after: bool, touch_modified: bool) -> bool {
+    fn save_form_impl(&mut self, hwnd: HWND, use_input: bool, close_after: bool, touch_modified: bool) -> bool {
         if self.form.is_none() {
-            return false;
-        }
-        let name = self.form.as_ref().unwrap().name.trim().to_string();
-        if name.is_empty() {
-            self.set_form_status("名称不能为空");
-            self.refresh_form_view(hwnd);
-            return false;
-        }
-        let address = self.form.as_ref().unwrap().address.trim().to_string();
-        if !address.is_empty() && !is_allowed_address(&address) {
-            self.set_form_status("地址仅支持 http/https");
-            self.refresh_form_view(hwnd);
             return false;
         }
         if self.snippet_book.is_none() {
@@ -1010,88 +1099,117 @@ impl App {
             self.refresh_form_view(hwnd);
             return false;
         }
-        let kind = self.form.as_ref().unwrap().kind;
-        let aliases = self.form.as_ref().unwrap().aliases_list();
-        let tags = self.form.as_ref().unwrap().tags_list();
-        let account = self.form.as_ref().unwrap().account.trim().to_string();
-        let body = self.form.as_ref().unwrap().body.clone();
-        let policy = self.form.as_ref().unwrap().policy.normalized();
-        let form_id = self.form.as_ref().unwrap().id.clone();
-        let manual_pw: Option<PlainSecret> = if apply_manual_password
-            && kind == SnippetKind::Sensitive
-            && self.form.as_ref().is_some_and(|f| !f.password_input.is_empty())
-        {
-            let mut tmp = std::mem::take(&mut self.form.as_mut().unwrap().password_input);
-            let sec = PlainSecret::from_str(&tmp);
-            zeroize_string(&mut tmp);
-            Some(sec)
-        } else {
-            None
+        let (mode, key, is_secret, policy) = {
+            let f = self.form.as_ref().unwrap();
+            (f.mode.clone(), f.key.trim().to_string(), f.is_secret, f.policy.normalized())
         };
+        if let Err(e) = validate_key(&key) {
+            self.set_form_status(&format!("键名不合法：{e}"));
+            self.refresh_form_view(hwnd);
+            return false;
+        }
+        let is_rename = matches!(&mode, FormMode::Rename { .. });
+        let is_new = matches!(&mode, FormMode::New { .. });
+        let mut plain_secret: Option<PlainSecret> = None;
+        let mut normal_text: Option<String> = None;
+        if !is_rename {
+            if is_secret {
+                if use_input || is_new {
+                    let mut tmp = std::mem::take(&mut self.form.as_mut().unwrap().value_input);
+                    if !tmp.is_empty() {
+                        plain_secret = Some(PlainSecret::from_str(&tmp));
+                    }
+                    zeroize_string(&mut tmp);
+                }
+            } else {
+                normal_text = Some(self.form.as_ref().unwrap().value_input.clone());
+            }
+        }
+        if is_new && is_secret && plain_secret.is_none() {
+            self.set_form_status("请输入敏感值");
+            self.refresh_form_view(hwnd);
+            return false;
+        }
         let now = xon_core::usage::now_ms();
         let dir = self.dir.clone();
         let sealer = dpapi::DpapiSealer;
-        let result: Result<String, String> = {
+        let result: Result<(FormMode, Option<Vec<String>>), String> = {
             let Some(book) = self.snippet_book.as_mut() else { return false };
-            (|| -> Result<String, String> {
-                let id = match &form_id {
-                    Some(id) if book.find(id).is_some() => id.clone(),
-                    _ => {
-                        let s = match kind {
-                            SnippetKind::Sensitive => Snippet::new_sensitive(&name, &account, now),
-                            SnippetKind::Normal => Snippet::new_normal(&name, &body, now),
-                        };
-                        let id = s.id.clone();
-                        book.entries.push(s);
-                        id
+            (|| -> Result<(FormMode, Option<Vec<String>>), String> {
+                let (next_mode, next_path) = match &mode {
+                    FormMode::New { parent } => {
+                        if parent.len() + 1 > MAX_DEPTH {
+                            return Err(format!("超过最大深度 {MAX_DEPTH} 层"));
+                        }
+                        if book.branch_at(parent).is_none() {
+                            return Err("父分支不存在".to_string());
+                        }
+                        let mut path = parent.clone();
+                        path.push(key.clone());
+                        if is_secret {
+                            let sec = plain_secret.as_ref().ok_or_else(|| "请输入敏感值".to_string())?;
+                            Self::ensure_snippet_key(book)?;
+                            let mut dummy = || [0u8; 32];
+                            book.create_secret_leaf(&path, sec, &sealer, now, &mut dummy)?;
+                            book.set_secret_policy(&path, &policy)?;
+                        } else {
+                            book.create_normal_leaf(&path, normal_text.as_deref().unwrap_or(""))?;
+                        }
+                        (FormMode::EditLeaf { path: path.clone() }, Some(path))
+                    }
+                    FormMode::Rename { parent, old_key } => {
+                        if book.branch_at(parent).is_none() {
+                            return Err("父分支不存在".to_string());
+                        }
+                        if key != *old_key {
+                            book.rename_child(parent, old_key, &key)?;
+                        }
+                        (FormMode::Rename { parent: parent.clone(), old_key: key.clone() }, None)
+                    }
+                    FormMode::EditLeaf { path } => {
+                        match book.node_at(path) {
+                            Some(Node::Leaf(_)) => {
+                                let v = normal_text.as_deref().unwrap_or("");
+                                book.set_normal_value(path, v)?;
+                            }
+                            Some(Node::Secret(_)) => {
+                                if let Some(sec) = plain_secret.as_ref() {
+                                    Self::ensure_snippet_key(book)?;
+                                    let mut dummy = || [0u8; 32];
+                                    book.replace_secret(path, sec, &sealer, now, &mut dummy)?;
+                                    book.set_secret_policy(path, &policy)?;
+                                } else {
+                                    book.set_secret_policy(path, &policy)?;
+                                }
+                            }
+                            _ => return Err("目标不是叶节点".to_string()),
+                        }
+                        (mode.clone(), None)
                     }
                 };
-                {
-                    let s = book.find_mut(&id).unwrap();
-                    s.kind = kind;
-                    s.name = name.clone();
-                    s.aliases = aliases.clone();
-                    s.tags = tags.clone();
-                    s.address = address.clone();
-                    s.account = account.clone();
-                    s.policy = policy.clone();
-                    if kind == SnippetKind::Normal {
-                        s.body = body.clone();
-                        s.password_enc = None;
-                        s.pending_enc = None;
-                        s.pending_since = None;
-                        s.history.clear();
-                    } else {
-                        s.body.clear();
-                    }
-                    if touch_modified {
-                        s.modified_at = now;
-                    }
-                }
-                if let Some(sec) = &manual_pw {
-                    if !book.has_history_key() {
-                        let key = dpapi::random_key_32()?;
-                        let mut once = Some(key);
-                        book.ensure_history_key(&sealer, &mut || once.take().unwrap_or([0u8; 32]))?;
-                    }
-                    let mut dummy = || [0u8; 32];
-                    book.set_password(&id, sec, &sealer, now, &mut dummy)?;
-                }
+                let _ = touch_modified;
                 book.save(&JsonSnippetStorage::new(&dir))?;
-                Ok(id)
+                Ok((next_mode, next_path))
             })()
         };
         match result {
-            Ok(id) => {
-                let pending = self
-                    .snippet_book
-                    .as_ref()
-                    .and_then(|b| b.find(&id))
-                    .is_some_and(|s| s.has_pending());
+            Ok((next_mode, next_path)) => {
+                let pending = match &next_mode {
+                    FormMode::EditLeaf { path } => self
+                        .snippet_book
+                        .as_ref()
+                        .and_then(|b| b.secret_at(path))
+                        .is_some_and(|s| s.pending_enc.is_some()),
+                    _ => false,
+                };
                 if let Some(f) = self.form.as_mut() {
-                    f.id = Some(id);
+                    f.mode = next_mode;
+                    if is_secret {
+                        f.clear_value_input();
+                    }
                     f.has_pending = pending;
                     f.status = Some("已保存".to_string());
+                    let _ = next_path;
                 }
                 self.trace("snippet_save", "ok=1");
                 if close_after {
@@ -1102,10 +1220,10 @@ impl App {
                 true
             }
             Err(e) => {
-                if let Some(sec) = manual_pw {
+                if let Some(sec) = plain_secret {
                     if let Ok(t) = sec.as_str() {
                         if let Some(f) = self.form.as_mut() {
-                            f.password_input = t.to_string();
+                            f.value_input = t.to_string();
                         }
                     }
                 }
@@ -1117,43 +1235,47 @@ impl App {
         }
     }
 
+    fn form_edit_path(&self) -> Option<Vec<String>> {
+        self.form.as_ref().and_then(|f| match &f.mode {
+            FormMode::EditLeaf { path } => Some(path.clone()),
+            _ => None,
+        })
+    }
+
     fn generate_pending(&mut self, hwnd: HWND) {
         let Some(f) = self.form.as_ref() else { return };
-        if f.kind != SnippetKind::Sensitive {
-            self.set_form_status("只有敏感条目可生成密码");
+        if !f.is_secret {
+            self.set_form_status("只有敏感叶可生成密码");
             self.refresh_form_view(hwnd);
             return;
         }
-        if !self.save_form_impl(hwnd, false, false, false) {
+        let needs_save = !matches!(&f.mode, FormMode::EditLeaf { .. });
+        if needs_save && !self.save_form_impl(hwnd, true, false, false) {
             return;
         }
+        let Some(path) = self.form_edit_path() else { return };
         if let Some(f) = self.form.as_mut() {
-            f.clear_password_input();
+            f.clear_value_input();
         }
-        let Some(id) = self.form.as_ref().and_then(|f| f.id.clone()) else { return };
-        let policy = self.form.as_ref().unwrap().policy.normalized();
+        let policy = match self.form.as_ref() {
+            Some(f) => f.policy.normalized(),
+            None => return,
+        };
         let dir = self.dir.clone();
         let now = xon_core::usage::now_ms();
         let sealer = dpapi::DpapiSealer;
         let mut rng = dpapi::OsRng;
         let gen_res: Result<PlainSecret, String> = {
             let Some(book) = self.snippet_book.as_mut() else { return };
-            match Self::ensure_snippet_key(book) {
-                Ok(()) => match book.generate_for(&id, &policy, &sealer, &mut rng) {
-                    Ok((pw, _fp)) => {
-                        let mut dummy = || [0u8; 32];
-                        match book
-                            .begin_pending(&id, &pw, &sealer, now, &mut dummy)
-                            .and_then(|_| book.save(&JsonSnippetStorage::new(&dir)))
-                        {
-                            Ok(()) => Ok(pw),
-                            Err(e) => Err(e),
-                        }
-                    }
-                    Err(e) => Err(e),
-                },
-                Err(e) => Err(e),
-            }
+            (|| -> Result<PlainSecret, String> {
+                Self::ensure_snippet_key(book)?;
+                let (pw, _fp) = book.generate_for(&path, &policy, &sealer, &mut rng)?;
+                let mut dummy = || [0u8; 32];
+                book.begin_pending(&path, &pw, &sealer, now, &mut dummy)?;
+                book.set_secret_policy(&path, &policy)?;
+                book.save(&JsonSnippetStorage::new(&dir))?;
+                Ok(pw)
+            })()
         };
         match gen_res {
             Ok(pw) => {
@@ -1181,8 +1303,8 @@ impl App {
     }
 
     fn copy_pending_password(&mut self, hwnd: HWND) {
-        let Some(id) = self.form.as_ref().and_then(|f| f.id.clone()) else { return };
-        let status = match self.snippet_secret(&id, true) {
+        let Some(path) = self.form_edit_path() else { return };
+        let status = match self.snippet_secret(&path, true) {
             Ok(sec) => match sec.as_str() {
                 Ok(t) => match self.write_snippet_clipboard(hwnd, t) {
                     Ok(_) => "待确认密码已重新复制到剪贴板（30 秒后自动清空）".to_string(),
@@ -1192,20 +1314,20 @@ impl App {
             },
             Err(e) => format!("复制失败：{e}"),
         };
-        self.trace("snippet_copy_pending", &format!("ok={}", status.starts_with("待确认")));
+        self.trace("snippet_copy_pending", &format!("ok={}", status.starts_with("待确认") as u8));
         self.set_form_status(&status);
         self.refresh_form_view(hwnd);
     }
 
     fn confirm_pending_password(&mut self, hwnd: HWND) {
-        let Some(id) = self.form.as_ref().and_then(|f| f.id.clone()) else { return };
+        let Some(path) = self.form_edit_path() else { return };
         let dir = self.dir.clone();
         let now = xon_core::usage::now_ms();
         let sealer = dpapi::DpapiSealer;
         let res: Result<(), String> = {
             let Some(book) = self.snippet_book.as_mut() else { return };
             let mut dummy = || [0u8; 32];
-            book.confirm_pending(&id, &sealer, now, &mut dummy)
+            book.confirm_pending(&path, &sealer, now, &mut dummy)
                 .and_then(|_| book.save(&JsonSnippetStorage::new(&dir)))
         };
         match res {
@@ -1225,11 +1347,11 @@ impl App {
     }
 
     fn cancel_pending_password(&mut self, hwnd: HWND) {
-        let Some(id) = self.form.as_ref().and_then(|f| f.id.clone()) else { return };
+        let Some(path) = self.form_edit_path() else { return };
         let dir = self.dir.clone();
         let res: Result<(), String> = {
             let Some(book) = self.snippet_book.as_mut() else { return };
-            book.cancel_pending(&id);
+            book.cancel_pending(&path);
             book.save(&JsonSnippetStorage::new(&dir))
         };
         match res {
@@ -1248,35 +1370,49 @@ impl App {
         self.refresh_form_view(hwnd);
     }
 
-    fn show_snippet_context_menu(&mut self, hwnd: HWND, row: usize, id: &str, x: i32, y: i32) {
-        let Some(s) = self.snippet_book.as_ref().and_then(|b| b.find(id)).cloned() else { return };
+    fn show_snippet_context_menu(&mut self, hwnd: HWND, row: usize, sref: &SnippetRef, x: i32, y: i32) {
+        let path = sref.path.clone();
+        let kind = sref.kind;
+        let Some(book) = self.snippet_book.as_ref() else { return };
+        let is_branch = kind == NodeKind::Branch;
+        let is_secret = kind == NodeKind::Secret;
+        let address_ok = kind == NodeKind::Normal
+            && book.normal_value(&path).is_some_and(|v| is_allowed_address(v.trim()));
         self.set_active(row as i32, hwnd);
         let mut items: Vec<(usize, String)> = Vec::new();
-        if !s.account.trim().is_empty() {
-            items.push((tray::CM_SNIP_COPY_ACCOUNT, "复制账号".to_string()));
+        if !is_branch {
+            items.push((tray::CM_SNIP_COPY, "复制".to_string()));
         }
-        if s.is_sensitive() && s.has_password() {
-            items.push((tray::CM_SNIP_COPY_PASSWORD, "复制密码".to_string()));
-        }
-        if !s.is_sensitive() && !s.body.is_empty() {
-            items.push((tray::CM_SNIP_COPY_BODY, "复制正文".to_string()));
-        }
-        if !s.address.trim().is_empty() {
+        if address_ok {
             items.push((tray::CM_SNIP_OPEN_ADDRESS, "打开地址".to_string()));
         }
-        items.push((tray::CM_SNIP_EDIT, "编辑".to_string()));
+        if is_secret {
+            items.push((tray::CM_SNIP_GENERATE, "生成新密码".to_string()));
+        }
+        if is_branch {
+            items.push((tray::CM_SNIP_NEW_CHILD, "在此新建键值".to_string()));
+        } else {
+            items.push((tray::CM_SNIP_EDIT, "编辑".to_string()));
+        }
+        items.push((tray::CM_SNIP_RENAME, "重命名".to_string()));
         items.push((tray::CM_SNIP_DELETE, "删除".to_string()));
         let colors = xon_core::theme::resolved_colors(&self.theme_module.appearance());
         self.modal_guard += 1;
         let picked = menu::show_menu(hwnd, (x, y), &items, colors, &self.cfg.font);
         self.modal_guard = self.modal_guard.saturating_sub(1);
         match picked {
-            Some(tray::CM_SNIP_COPY_ACCOUNT) => self.snippet_copy_account(hwnd, id),
-            Some(tray::CM_SNIP_COPY_PASSWORD) => self.snippet_copy_password(hwnd, id),
-            Some(tray::CM_SNIP_COPY_BODY) => self.snippet_copy_body(hwnd, id),
-            Some(tray::CM_SNIP_OPEN_ADDRESS) => self.snippet_open_address(hwnd, id),
-            Some(tray::CM_SNIP_EDIT) => self.open_form_for_edit(hwnd, id),
-            Some(tray::CM_SNIP_DELETE) => self.snippet_delete(hwnd, id),
+            Some(tray::CM_SNIP_COPY) => self.snippet_copy_action(hwnd, &path, kind, false),
+            Some(tray::CM_SNIP_GENERATE) => self.snippet_generate_new_password(hwnd, &path),
+            Some(tray::CM_SNIP_OPEN_ADDRESS) => self.snippet_open_address(hwnd, &path),
+            Some(tray::CM_SNIP_NEW_CHILD) => self.open_form_new(hwnd, path.clone()),
+            Some(tray::CM_SNIP_EDIT) => self.open_form_edit_leaf(hwnd, &path),
+            Some(tray::CM_SNIP_RENAME) => {
+                if let Some(old_key) = path.last().cloned() {
+                    let parent = path[..path.len() - 1].to_vec();
+                    self.open_form_rename(hwnd, parent, &old_key);
+                }
+            }
+            Some(tray::CM_SNIP_DELETE) => self.snippet_delete(hwnd, &path),
             _ => {}
         }
         self.after_modal(hwnd);
@@ -1308,16 +1444,13 @@ impl App {
                 return;
             }
         };
-        let (added, updated) = {
+        let preview = {
             let book = self.snippet_book.as_ref().unwrap();
             xon_core::snippets::import::preview_import(book, &plan)
         };
         let msg = format!(
-            "将导入 {} 条（新增 {}、更新 {}），跳过 {} 条坏数据。\n同名条目更新，不同名新增。\n\n继续导入？",
-            plan.total(),
-            added,
-            updated,
-            plan.rejected_count()
+            "将导入 {} 条（新增 {}、更新 {}），跳过 {} 条坏数据或路径冲突。\n同路径更新，新路径新增，分支递归合并。\n\n继续导入？",
+            preview.total, preview.added, preview.updated, preview.skipped
         );
         if !tray::confirm_yes_no("导入片段模板", &msg) {
             return;
@@ -1325,8 +1458,8 @@ impl App {
         let now = xon_core::usage::now_ms();
         let sealer = dpapi::DpapiSealer;
         let dir = self.dir.clone();
-        let has_pw = plan.entries.iter().any(|e| e.password.is_some());
-        if has_pw {
+        let has_secret = plan.ops.iter().any(|o| matches!(&o.value, ImportValue::Secret(_)));
+        if has_secret {
             let key_res = {
                 let book = self.snippet_book.as_mut().unwrap();
                 Self::ensure_snippet_key(book)
@@ -1347,15 +1480,15 @@ impl App {
                 self.trace(
                     "snippet_import",
                     &format!(
-                        "total={} added={} updated={} rejected={}",
-                        summary.total, summary.added, summary.updated, summary.rejected
+                        "total={} added={} updated={} skipped={}",
+                        summary.total, summary.added, summary.updated, summary.skipped
                     ),
                 );
                 self.notify_user(
                     "xon",
                     &format!(
                         "导入完成：新增 {}、更新 {}、跳过 {}。程序不保留明文副本，请删除导入文件。",
-                        summary.added, summary.updated, summary.rejected
+                        summary.added, summary.updated, summary.skipped
                     ),
                 );
                 if self.visible {
@@ -1376,10 +1509,7 @@ impl App {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis())
                 .unwrap_or(0);
-            let redact = self
-                .form
-                .as_ref()
-                .is_some_and(|f| f.editing && f.editing_field == Some(FormField::Password));
+            let redact = self.form.as_ref().is_some_and(|f| f.is_secret_input());
             let text = if redact {
                 "\"***\"".to_string()
             } else {
@@ -1469,8 +1599,9 @@ impl App {
         };
         let has_icon = |p: &str| self.icon_pixels.contains_key(p);
         let snippet_ctx = self.snippet_book.as_ref().map(|b| SnippetContext {
-            entries: &b.entries,
-            usage: &b.usage,
+            book: b,
+            path: &self.snip_path,
+            filter: self.snip_filter,
             now_ms: xon_core::usage::now_ms(),
         });
         derive_view(&ViewParams {
@@ -1646,7 +1777,19 @@ impl App {
     }
 
     fn recompute(&mut self, hwnd: HWND) {
+        while !self.snip_path.is_empty()
+            && self.snippet_book.as_ref().is_none_or(|b| b.branch_at(&self.snip_path).is_none())
+        {
+            self.snip_path.pop();
+        }
         let raw = self.query_string();
+        if self.snippet_book.is_some() {
+            if let Some((filter, _)) = xon_core::view::parse_snippet_scope(&raw) {
+                self.snip_filter = filter;
+            } else if self.snip_path.is_empty() && !raw.trim().is_empty() {
+                self.snip_filter = SnippetFilter::All;
+            }
+        }
         let mut state = self.build_view(&raw);
         if !state.filtered.is_empty() {
             // Decode cached icons before the final row build so cached icons render immediately
@@ -1983,7 +2126,7 @@ impl App {
             RowAction::Option(action) => {
                 self.run_command_action(action, hwnd);
             }
-            RowAction::Snippet(sref) => self.snippet_default_action(hwnd, &sref.id),
+            RowAction::Snippet(sref) => self.snippet_enter_action(hwnd, &sref),
             RowAction::None => {}
         }
     }
@@ -2076,15 +2219,22 @@ impl App {
         };
         let dark_theme = self.theme_module.appearance().theme == xon_core::theme::ThemeMode::Dark;
         let mat_acrylic = self.applied_material == MaterialPref::Acrylic;
-        let input_masked = self
-            .form
-            .as_ref()
-            .is_some_and(|f| f.editing && f.editing_field == Some(FormField::Password));
+        let input_masked = self.form.as_ref().is_some_and(|f| f.is_secret_input());
+        let placeholder = match self.form.as_ref() {
+            Some(f) if f.is_secret_input() => {
+                if matches!(f.mode, FormMode::EditLeaf { .. }) {
+                    "留空 = 不修改"
+                } else {
+                    "输入敏感值（保存时加密）"
+                }
+            }
+            _ => "想到什么了？",
+        };
         if let Some(r) = self.renderer.as_mut() {
             r.set_material_mode(mat_acrylic, dark_theme);
             r.set_acrylic_opacity(self.preview_opacity, self.committed_opacity);
             r.set_input_masked(input_masked);
-            r.set_placeholder(if input_masked { "留空 = 不修改" } else { "想到什么了？" });
+            r.set_placeholder(placeholder);
             if let Err(e) = r.render(
                 hwnd,
                 &self.edit,
@@ -2112,6 +2262,9 @@ impl App {
             return;
         }
         if query_changed {
+            if !self.query_string().is_empty() {
+                self.snip_restore = None;
+            }
             self.browsing = false;
             self.selected = 0;
             self.recompute(hwnd);
@@ -2132,11 +2285,44 @@ impl App {
         unsafe {
             self.reset_view_state(hwnd);
             self.refresh_usage();
+            self.snip_path.clear();
+            self.snip_filter = SnippetFilter::All;
+            let mut restore_select: Option<String> = None;
+            let restore_plan = if let Some(st) = self.snip_restore.clone() {
+                self.snippet_book.as_ref().map(|book| {
+                    let children = book
+                        .branch_at(&st.path)
+                        .map(|b| b.ordered_child_keys())
+                        .unwrap_or_default();
+                    resolve_restore(Some(&st), xon_core::usage::now_ms(), &children)
+                })
+            } else {
+                None
+            };
+            if let Some(plan) = restore_plan {
+                if plan.clear {
+                    self.snip_restore = None;
+                    self.trace("snippet_restore", "cleared=1");
+                } else {
+                    self.snip_path = plan.path;
+                    restore_select = plan.select_key;
+                    self.trace(
+                        "snippet_restore",
+                        &format!("depth={} select={}", self.snip_path.len(), restore_select.as_deref().unwrap_or("")),
+                    );
+                }
+            }
             if self.snippet_book.is_some() {
                 // Empty-query recent snippets need a view before the window size is
                 // computed so the window appears at its final height on the first frame.
                 let raw = self.query_string();
-                let state = self.build_view(&raw);
+                let mut state = self.build_view(&raw);
+                if let Some(k) = restore_select {
+                    if let Some(idx) = state.rows.iter().position(|r| !r.is_note && r.name == k) {
+                        self.selected = idx as i32;
+                        state = self.build_view(&raw);
+                    }
+                }
                 self.selected = state.selected;
                 if (state.target_height - self.logical_h).abs() > 0.01 {
                     self.logical_h = state.target_height;
@@ -2222,6 +2408,8 @@ impl App {
             self.visible = false;
             self.form = None;
             self.form_return_query.clear();
+            self.snip_path.clear();
+            self.snip_filter = SnippetFilter::All;
             self.trace("hide", "");
             self.reset_view_state(hwnd);
             self.icon_pixels.clear();
@@ -2254,7 +2442,7 @@ impl App {
         let Some(action) = self.view.rows.get(row).map(|r| r.action.clone()) else { return };
         match action {
             RowAction::Snippet(sref) => {
-                self.show_snippet_context_menu(hwnd, row, &sref.id, x, y);
+                self.show_snippet_context_menu(hwnd, row, &sref, x, y);
             }
             RowAction::Launch(app) => {
                 let location = reveal_path(&app.launch_path);
@@ -2326,7 +2514,7 @@ impl App {
             }
             Some(tray::TID_NEW_SNIPPET) => {
                 self.show(hwnd);
-                self.open_form_new(hwnd);
+                self.open_form_new(hwnd, Vec::new());
             }
             Some(tray::TID_IMPORT_SNIPPETS) => {
                 self.show(hwnd);
@@ -2712,13 +2900,26 @@ unsafe fn handle_key_down(hwnd: HWND, state: &mut App, vk: u32, msg: u32, wparam
     if ctrl {
         if vk == VK_N.0 as u32 {
             if state.snippet_book.is_some() {
-                state.open_form_new(hwnd);
+                let parent = if state
+                    .snippet_book
+                    .as_ref()
+                    .is_some_and(|b| b.branch_at(&state.snip_path).is_some())
+                {
+                    state.snip_path.clone()
+                } else {
+                    Vec::new()
+                };
+                state.open_form_new(hwnd, parent);
             }
             return Some(LRESULT(0));
         }
         if vk == VK_RETURN.0 as u32 {
             if let Some(RowAction::Snippet(sref)) = state.selected_row_action() {
-                state.open_form_for_edit(hwnd, &sref.id);
+                if sref.kind == NodeKind::Branch {
+                    state.enter_snippet_branch(hwnd, sref.path);
+                } else {
+                    state.open_form_edit_leaf(hwnd, &sref.path);
+                }
             } else {
                 state.activate(state.selected, true, hwnd);
             }
@@ -2794,8 +2995,19 @@ unsafe fn handle_key_down(hwnd: HWND, state: &mut App, vk: u32, msg: u32, wparam
         x if x == VK_HOME.0 as u32 => { state.edit.move_home(shift); state.draw(hwnd); true }
         x if x == VK_END.0 as u32 => { state.edit.move_end(shift); state.draw(hwnd); true }
         x if x == VK_BACK.0 as u32 => {
-            let changed = state.edit.backspace();
-            if changed { state.after_edit(hwnd, true, "backspace"); } else { state.draw(hwnd); }
+            if state.query_string().is_empty() && !state.snip_path.is_empty() {
+                state.snip_path.pop();
+                if state.snip_path.is_empty() {
+                    state.snip_filter = SnippetFilter::All;
+                    state.snip_restore = None;
+                }
+                state.selected = 0;
+                state.browsing = false;
+                state.recompute(hwnd);
+            } else {
+                let changed = state.edit.backspace();
+                if changed { state.after_edit(hwnd, true, "backspace"); } else { state.draw(hwnd); }
+            }
             true
         }
         x if x == VK_DELETE.0 as u32 => {
@@ -2814,10 +3026,12 @@ unsafe fn handle_key_down(hwnd: HWND, state: &mut App, vk: u32, msg: u32, wparam
         }
         x if x == VK_RETURN.0 as u32 => {
             if let Some(RowAction::Snippet(sref)) = state.selected_row_action() {
-                if shift {
-                    state.snippet_shift_action(hwnd, &sref.id);
+                if sref.kind == NodeKind::Branch {
+                    state.enter_snippet_branch(hwnd, sref.path);
+                } else if shift {
+                    state.snippet_copy_action(hwnd, &sref.path, sref.kind, true);
                 } else {
-                    state.snippet_default_action(hwnd, &sref.id);
+                    state.snippet_paste_action(hwnd, &sref.path, sref.kind);
                 }
             } else {
                 state.activate(state.selected, shift && ctrl, hwnd);
@@ -2836,8 +3050,19 @@ unsafe fn handle_key_down(hwnd: HWND, state: &mut App, vk: u32, msg: u32, wparam
             } else if state.query_string().starts_with('/') {
                 state.edit.reset();
                 state.selected = 0;
+                state.snip_filter = SnippetFilter::All;
+                state.recompute(hwnd);
+            } else if state.query_string().is_empty() && !state.snip_path.is_empty() {
+                state.snip_path.pop();
+                if state.snip_path.is_empty() {
+                    state.snip_restore = None;
+                    state.snip_filter = SnippetFilter::All;
+                }
+                state.selected = 0;
+                state.browsing = false;
                 state.recompute(hwnd);
             } else {
+                state.snip_restore = None;
                 state.hide(hwnd);
             }
             true

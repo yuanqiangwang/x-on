@@ -31,12 +31,13 @@ pub const WM_TRAY: u32 = 0x8000 + 0x42; // WM_APP + 0x42
 
 pub const CM_RUN_ADMIN: usize = 101;
 pub const CM_REVEAL: usize = 102;
-pub const CM_SNIP_COPY_ACCOUNT: usize = 201;
-pub const CM_SNIP_COPY_PASSWORD: usize = 202;
-pub const CM_SNIP_COPY_BODY: usize = 203;
+pub const CM_SNIP_COPY: usize = 201;
+pub const CM_SNIP_GENERATE: usize = 202;
 pub const CM_SNIP_OPEN_ADDRESS: usize = 204;
 pub const CM_SNIP_EDIT: usize = 205;
 pub const CM_SNIP_DELETE: usize = 206;
+pub const CM_SNIP_RENAME: usize = 207;
+pub const CM_SNIP_NEW_CHILD: usize = 208;
 
 pub const TID_ADD_PORTABLE: usize = 1001;
 pub const TID_OPEN_CONFIG: usize = 1002;

@@ -803,8 +803,8 @@ impl Renderer {
                 }
                 if f.has_valid_selection {
                     if f.snippet_selected {
-                        groups.push(vec![("↵", true), (" 粘贴", false)]);
-                        groups.push(vec![("Shift+↵", true), (" 密码/复制", false)]);
+                        groups.push(vec![("↵", true), (" 粘贴/进入", false)]);
+                        groups.push(vec![("Shift+↵", true), (" 仅复制", false)]);
                     } else {
                         let verb = if f.in_slash {
                             if f.active_cmd { " 应用" } else { " 确认" }
@@ -816,7 +816,7 @@ impl Renderer {
                 }
                 if !f.in_slash {
                     if f.snippet_selected {
-                        groups.push(vec![("Ctrl+↵", true), (" 编辑", false)]);
+                        groups.push(vec![("Ctrl+↵", true), (" 编辑/进入", false)]);
                     } else {
                         groups.push(vec![
                             ("Ctrl+↵", true),

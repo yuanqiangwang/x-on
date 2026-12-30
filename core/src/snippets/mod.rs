@@ -1,19 +1,24 @@
-//! Snippet library (pure logic): model, DPAPI-agnostic storage, pinyin/ID
-//! search, password generator, and import parsing. No Win32 dependency here.
+//! Snippet library (pure logic): model, storage, v1 migration, full-path search,
+//! session restore, import merge and password generator. No Win32 dependency here.
 
 pub mod crypto;
 pub mod generator;
 pub mod import;
+pub mod migrate;
 pub mod model;
 pub mod search;
+pub mod session;
 pub mod storage;
 
 pub use crypto::PlainSecret;
 pub use model::{
-    is_allowed_address, join_list, new_snippet_id, split_list, PasswordPolicy, Snippet, SnippetKind,
-    SNIPPETS_FILE,
+    is_allowed_address, join_list, new_uid, split_list, validate_key, NodeKind, PasswordPolicy,
+    SNIPPETS_FILE, SNIPPET_FILE_VERSION, V1_BACKUP_FILE,
 };
-pub use search::{recent_snippets, search_snippets, SnippetFilter, SnippetHit};
+pub use search::{
+    browse_level, breadcrumb, search_nodes, SnippetFilter, SnippetHit, SnippetIndex,
+};
+pub use session::{resolve_restore, RestorePlan, RestoreState, RESTORE_TTL_MS};
 pub use storage::{
     Book, JsonSnippetStorage, LoadReport, SecretSealer, SnippetStorage, StoredDoc,
 };

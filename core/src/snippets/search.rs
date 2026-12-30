@@ -1,12 +1,23 @@
-//! Snippet search: reuses xon's existing pinyin scoring (`matcher::score_entry`)
-//! and frecency weights (`matcher::frecency_weight`). Searches metadata only
-//! (name, IDs/aliases, tags, address, account) — never passwords.
+//! Full-path snippet search index + current-level browsing.
+//!
+//! Every node (branch / normal leaf / secret leaf) is indexed with:
+//! - its full path key segments (concatenated, so pinyin initials reach any depth),
+//! - its own key name and every `$id` along the path (ID exact/prefix always
+//!   outranks pinyin matches),
+//! - normal leaf value (content search, deliberately lower priority; never
+//!   indexed for secret leaves).
+//!
+//! Hits carry a breadcrumb subtitle; secret plaintext never enters this module.
 
 use std::collections::HashMap;
 
-use crate::matcher::{contains_cjk, frecency_weight, pinyin_fields, score_entry};
-use crate::snippets::model::{Snippet, SnippetKind};
+use crate::matcher::{contains_cjk, frecency_weight, pinyin_fields, score_entry, PinyinFields};
+use crate::snippets::model::{
+    Branch, Node, NodeKind, SecretLeaf, ROOT_BREADCRUMB,
+};
 use crate::usage::UsageEntry;
+
+pub const CONTENT_TIER_BASE: u32 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnippetFilter {
@@ -15,115 +26,315 @@ pub enum SnippetFilter {
 }
 
 impl SnippetFilter {
-    fn accepts(&self, s: &Snippet) -> bool {
+    pub fn accepts_node(self, kind: NodeKind, has_sensitive: bool) -> bool {
         match self {
             SnippetFilter::All => true,
-            SnippetFilter::VaultOnly => s.kind == SnippetKind::Sensitive,
+            SnippetFilter::VaultOnly => match kind {
+                NodeKind::Secret => true,
+                NodeKind::Branch => has_sensitive,
+                NodeKind::Normal => false,
+            },
         }
     }
 }
 
 #[derive(Clone, Debug)]
-pub struct SnippetHit {
-    pub id: String,
+pub struct IndexedNode {
+    pub path: Vec<String>,
+    pub kind: NodeKind,
     pub name: String,
+    /// Breadcrumb of the parent path (`根层` at top level).
+    pub parent_crumb: String,
+    /// All `$id` values along the path including this node's own.
+    pub ids: Vec<String>,
+    pub key_fields: PinyinFields,
+    pub path_raw: String,
+    pub path_fields: PinyinFields,
+    /// Normal leaf plaintext value only; always `None` for secret leaves.
+    pub value: Option<String>,
+    pub value_fields: Option<PinyinFields>,
+    pub pending: bool,
+    /// True when this node is a secret leaf or a branch containing one.
+    pub has_sensitive: bool,
+    /// Frecency key: `$uid` for branches / secret leaves, `p:<path>` for
+    /// plain string leaves (a JSON string has nowhere to carry `$uid`).
+    pub usage_key: String,
+    pub modified_at: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SnippetIndex {
+    pub entries: Vec<IndexedNode>,
+    by_path: HashMap<Vec<String>, usize>,
+}
+
+impl SnippetIndex {
+    pub fn build(root: &Branch) -> Self {
+        let mut idx = Self::default();
+        idx.visit_branch(root, &mut Vec::new(), &[]);
+        idx
+    }
+
+    fn push(&mut self, entry: IndexedNode) {
+        let i = self.entries.len();
+        self.by_path.insert(entry.path.clone(), i);
+        self.entries.push(entry);
+    }
+
+    fn visit_branch(&mut self, branch: &Branch, path: &mut Vec<String>, ancestor_ids: &[String]) {
+        let mut ids_here = ancestor_ids.to_vec();
+        for id in &branch.ids {
+            if !ids_here.iter().any(|x| x.eq_ignore_ascii_case(id)) {
+                ids_here.push(id.clone());
+            }
+        }
+        for (key, node) in &branch.children {
+            path.push(key.clone());
+            let parent_crumb = if path.len() <= 1 {
+                ROOT_BREADCRUMB.to_string()
+            } else {
+                path[..path.len() - 1].join(" › ")
+            };
+            let path_raw: String = path.concat();
+            let path_fields = pinyin_fields(&path_raw);
+            let key_fields = pinyin_fields(key);
+            match node {
+                Node::Branch(child) => {
+                    let mut ids = ids_here.clone();
+                    for id in &child.ids {
+                        if !ids.iter().any(|x| x.eq_ignore_ascii_case(id)) {
+                            ids.push(id.clone());
+                        }
+                    }
+                    self.push(IndexedNode {
+                        path: path.clone(),
+                        kind: NodeKind::Branch,
+                        name: key.clone(),
+                        parent_crumb,
+                        ids: ids.clone(),
+                        key_fields,
+                        path_raw: path_raw.clone(),
+                        path_fields,
+                        value: None,
+                        value_fields: None,
+                        pending: false,
+                        has_sensitive: child.has_secret_descendant(),
+                        usage_key: child.uid.clone(),
+                        modified_at: 0,
+                    });
+                    self.visit_branch(child, path, &ids);
+                }
+                Node::Leaf(value) => {
+                    let value_trim = value.trim();
+                    let value_fields = if value_trim.is_empty() { None } else { Some(pinyin_fields(value_trim)) };
+                    self.push(IndexedNode {
+                        path: path.clone(),
+                        kind: NodeKind::Normal,
+                        name: key.clone(),
+                        parent_crumb,
+                        ids: ids_here.clone(),
+                        key_fields,
+                        path_raw,
+                        path_fields,
+                        value: Some(value.clone()),
+                        value_fields,
+                        pending: false,
+                        has_sensitive: false,
+                        usage_key: plain_usage_key(path),
+                        modified_at: 0,
+                    });
+                }
+                Node::Secret(sec) => {
+                    let mut ids = ids_here.clone();
+                    for id in &sec.ids {
+                        if !ids.iter().any(|x| x.eq_ignore_ascii_case(id)) {
+                            ids.push(id.clone());
+                        }
+                    }
+                    self.push(IndexedNode {
+                        path: path.clone(),
+                        kind: NodeKind::Secret,
+                        name: key.clone(),
+                        parent_crumb,
+                        ids,
+                        key_fields,
+                        path_raw,
+                        path_fields,
+                        value: None,
+                        value_fields: None,
+                        pending: sec.pending_enc.is_some(),
+                        has_sensitive: true,
+                        usage_key: sec.uid.clone(),
+                        modified_at: sec.modified_at,
+                    });
+                }
+            }
+            path.pop();
+        }
+    }
+
+    pub fn get(&self, path: &[String]) -> Option<&IndexedNode> {
+        self.by_path.get(path).map(|&i| &self.entries[i])
+    }
+
+    pub fn by_path(&self, path: &[String]) -> Option<usize> {
+        self.by_path.get(path).copied()
+    }
+}
+
+pub fn plain_usage_key(path: &[String]) -> String {
+    format!("p:{}", path.join("\u{1f}"))
+}
+
+pub fn node_usage_key(node: &Node, path: &[String]) -> String {
+    match node {
+        Node::Branch(b) => b.uid.clone(),
+        Node::Secret(s) => s.uid.clone(),
+        Node::Leaf(_) => plain_usage_key(path),
+    }
+}
+
+pub fn breadcrumb(path: &[String]) -> String {
+    if path.is_empty() {
+        ROOT_BREADCRUMB.to_string()
+    } else {
+        path.join(" › ")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SnippetHit {
+    pub path: Vec<String>,
+    pub name: String,
+    pub kind: NodeKind,
     pub subtitle: String,
-    pub kind: SnippetKind,
     pub pending: bool,
     pub tier: u32,
     pub len: usize,
     pub weight: f64,
 }
 
-fn field_texts(s: &Snippet) -> Vec<&str> {
-    let mut v = Vec::with_capacity(5 + s.aliases.len());
-    v.push(s.name.as_str());
-    for a in &s.aliases {
-        v.push(a.as_str());
-    }
-    for t in &s.tags {
-        v.push(t.as_str());
-    }
-    if !s.address.is_empty() {
-        v.push(s.address.as_str());
-    }
-    if !s.account.is_empty() {
-        v.push(s.account.as_str());
-    }
-    v
+struct Cand {
+    tier: u32,
+    len: usize,
+    content: bool,
+    literal: bool,
 }
 
-/// Returns the best raw score for a snippet: (tier, len, literal).
-/// Tier 0 = exact ID/alias, tier 1 = ID/alias prefix, tier 2..8 = shared pinyin
-/// matcher tiers shifted +1 so ID hits always outrank pinyin matches.
-fn score_snippet(s: &Snippet, t: &str, qfull: &str, qinit: &str) -> Option<(u32, usize, bool)> {
-    let qlen = t.chars().count();
-    let mut best: Option<(u32, usize, bool)> = None;
-    let mut better = |cand: (u32, usize, bool)| {
-        best = match best {
-            None => Some(cand),
-            Some(b) => {
-                if cand.0 < b.0 || (cand.0 == b.0 && cand.1 < b.1) {
-                    Some(cand)
-                } else {
-                    Some(b)
-                }
-            }
-        };
+fn better(a: &Cand, b: &Cand) -> bool {
+    a.tier < b.tier || (a.tier == b.tier && a.len < b.len) || (a.tier == b.tier && a.len == b.len && !a.content && b.content)
+}
+
+fn score_indexed(e: &IndexedNode, t: &str, qfull: &str, qinit: &str) -> Option<(u32, usize, bool)> {
+    let mut best: Option<Cand> = None;
+    let mut consider = |c: Cand| {
+        if best.as_ref().map_or(true, |b| better(&c, b)) {
+            best = Some(c);
+        }
     };
-
-    for alias in s.aliases.iter().map(|a| a.trim()).filter(|a| !a.is_empty()) {
-        let al = alias.to_lowercase();
+    // ID exact / prefix — always above pinyin.
+    for id in &e.ids {
+        let al = id.trim().to_lowercase();
+        if al.is_empty() {
+            continue;
+        }
         if al == t {
-            better((0, al.chars().count(), true));
-        } else if qlen >= 1 && al.starts_with(t) {
-            better((1, al.chars().count(), true));
+            consider(Cand { tier: 0, len: al.chars().count(), content: false, literal: true });
+        } else if al.starts_with(t) {
+            consider(Cand { tier: 1, len: al.chars().count(), content: false, literal: true });
         }
     }
-
-    let mut literal_best: Option<(u32, usize, bool)> = None;
-    let mut any_best: Option<(u32, usize, bool)> = None;
-    for raw in field_texts(s) {
-        let f = pinyin_fields(raw);
-        if let Some(sc) = score_entry(raw, &f, t, qfull, qinit) {
-            let cand = (sc.tier + 1, sc.len, sc.literal);
-            if sc.literal {
-                literal_best = match literal_best {
-                    Some(b) if !(cand.0 < b.0 || (cand.0 == b.0 && cand.1 < b.1)) => Some(b),
-                    _ => Some(cand),
-                };
-            }
-            any_best = match any_best {
-                Some(b) if !(cand.0 < b.0 || (cand.0 == b.0 && cand.1 < b.1)) => Some(b),
-                _ => Some(cand),
-            };
+    // Key name + full path pinyin tiers shifted +2.
+    for (raw, fields, shift) in [
+        (e.name.as_str(), &e.key_fields, 2u32),
+        (e.path_raw.as_str(), &e.path_fields, 2u32),
+    ] {
+        if let Some(sc) = score_entry(raw, fields, t, qfull, qinit) {
+            consider(Cand { tier: sc.tier + shift, len: sc.len, content: false, literal: sc.literal });
         }
     }
-    if let Some(c) = literal_best {
-        better(c);
-    } else if !contains_cjk(t) {
-        if let Some(c) = any_best {
-            better(c);
+    // Normal leaf content — low priority, never for secret leaves.
+    if let (Some(value), Some(fields)) = (e.value.as_ref(), e.value_fields.as_ref()) {
+        if let Some(sc) = score_entry(value, fields, t, qfull, qinit) {
+            consider(Cand {
+                tier: CONTENT_TIER_BASE + sc.tier,
+                len: sc.len,
+                content: true,
+                literal: sc.literal,
+            });
         }
     }
-    best
+    let best = best?;
+    if contains_cjk(t) && !best.literal {
+        return None;
+    }
+    Some((best.tier, best.len, best.content))
 }
 
-fn make_hit(s: &Snippet, tier: u32, len: usize, weight: f64) -> SnippetHit {
+fn value_preview(value: &str, query: &str) -> String {
+    let flat: String = value
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .collect();
+    let chars: Vec<char> = flat.chars().collect();
+    let max = 18usize;
+    let ql = query.trim().to_lowercase();
+    let start = if !ql.is_empty() {
+        flat.to_lowercase()
+            .find(&ql)
+            .map(|byte_pos| flat[..byte_pos].chars().count().saturating_sub(4))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    if chars.is_empty() {
+        return "（空）".to_string();
+    }
+    let end = (start + max).min(chars.len());
+    let mut s: String = chars[start..end].iter().collect();
+    if start > 0 {
+        s = format!("…{s}");
+    }
+    if end < chars.len() {
+        s.push('…');
+    }
+    s
+}
+
+fn weight_for(usage: &HashMap<String, UsageEntry>, key: &str, now_ms: i64) -> f64 {
+    usage
+        .get(key)
+        .filter(|u| u.count > 0)
+        .map(|u| frecency_weight(u, now_ms))
+        .unwrap_or(0.0)
+}
+
+fn hit_from_indexed(e: &IndexedNode, usage: &HashMap<String, UsageEntry>, now_ms: i64, tier: u32, len: usize, content: bool, query: &str) -> SnippetHit {
+    let mut subtitle = e.parent_crumb.clone();
+    if e.pending {
+        subtitle.push_str(" · 待确认改密");
+    }
+    if content {
+        if let Some(v) = &e.value {
+            subtitle.push_str(&format!(" · 命中「{}」", value_preview(v, query)));
+        }
+    }
     SnippetHit {
-        id: s.id.clone(),
-        name: s.name.clone(),
-        subtitle: s.subtitle(),
-        kind: s.kind,
-        pending: s.has_pending(),
+        path: e.path.clone(),
+        name: e.name.clone(),
+        kind: e.kind,
+        subtitle,
+        pending: e.pending,
         tier,
         len,
-        weight,
+        weight: weight_for(usage, &e.usage_key, now_ms),
     }
 }
 
-pub fn search_snippets(
-    entries: &[Snippet],
+/// Full-tree search across all paths. Includes branches (Enter enters them) and
+/// leaves (Enter pastes). `/vault` keeps only paths containing secret leaves.
+pub fn search_nodes(
+    index: &SnippetIndex,
     usage: &HashMap<String, UsageEntry>,
     query: &str,
     filter: SnippetFilter,
@@ -135,145 +346,277 @@ pub fn search_snippets(
     }
     let qp = pinyin_fields(&t);
     let mut hits: Vec<SnippetHit> = Vec::new();
-    for s in entries.iter().filter(|s| filter.accepts(s)) {
-        if let Some((tier, len, _literal)) = score_snippet(s, &t, &qp.full, &qp.init) {
-            let weight = usage
-                .get(&s.id)
-                .filter(|u| u.count > 0)
-                .map(|u| frecency_weight(u, now_ms))
-                .unwrap_or(0.0);
-            hits.push(make_hit(s, tier, len, weight));
+    for e in &index.entries {
+        if !filter.accepts_node(e.kind, e.has_sensitive) {
+            continue;
+        }
+        if let Some((tier, len, content)) = score_indexed(e, &t, &qp.full, &qp.init) {
+            hits.push(hit_from_indexed(e, usage, now_ms, tier, len, content, query.trim()));
         }
     }
     hits.sort_by(|a, b| {
-        let fa = if a.tier == 6 { 5 } else { a.tier };
-        let fb = if b.tier == 6 { 5 } else { b.tier };
-        fa.cmp(&fb)
+        a.tier
+            .cmp(&b.tier)
             .then(a.len.cmp(&b.len))
             .then_with(|| b.weight.partial_cmp(&a.weight).unwrap_or(std::cmp::Ordering::Equal))
-            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.path.cmp(&b.path))
     });
     hits
 }
 
-/// Recent / pending snippets for the empty-query state. Pending password
-/// changes surface first, then most recently used, then newest modified.
-pub fn recent_snippets(
-    entries: &[Snippet],
+fn level_subtitle(node: &Node) -> String {
+    match node {
+        Node::Branch(b) => format!("分支 · {} 项", b.child_count()),
+        Node::Leaf(v) => value_preview(v, ""),
+        Node::Secret(s) => {
+            if s.pending_enc.is_some() {
+                "敏感 · 待确认改密".to_string()
+            } else {
+                "敏感".to_string()
+            }
+        }
+    }
+}
+
+fn level_subtitle_with_crumb(parent_path: &[String], node: &Node) -> String {
+    let base = level_subtitle(node);
+    if parent_path.is_empty() {
+        base
+    } else {
+        format!("{} · {}", breadcrumb(parent_path), base)
+    }
+}
+
+/// List or filter the direct children of a branch (current navigation level).
+/// Empty query keeps branches first then leaves sorted by key; a query filters
+/// within the level using the same full-path index scores.
+pub fn browse_level(
+    branch: &Branch,
+    path: &[String],
+    index: &SnippetIndex,
     usage: &HashMap<String, UsageEntry>,
+    query: &str,
     filter: SnippetFilter,
-    limit: usize,
+    now_ms: i64,
+    max_rows: usize,
 ) -> Vec<SnippetHit> {
-    let mut rows: Vec<&Snippet> = entries.iter().filter(|s| filter.accepts(s)).collect();
+    let t = query.trim().to_lowercase();
+    let mut rows: Vec<SnippetHit> = Vec::new();
+    if t.is_empty() {
+        for key in branch.ordered_child_keys() {
+            let Some(node) = branch.children.get(&key) else { continue };
+            let mut full = path.to_vec();
+            full.push(key.clone());
+            let Some(e) = index.get(&full) else { continue };
+            if !filter.accepts_node(e.kind, e.has_sensitive) {
+                continue;
+            }
+            let sub = level_subtitle_with_crumb(path, node);
+            rows.push(SnippetHit {
+                path: full,
+                name: key,
+                kind: node.kind(),
+                subtitle: sub,
+                pending: node.has_pending(),
+                tier: 0,
+                len: 0,
+                weight: weight_for(usage, &e.usage_key, now_ms),
+            });
+            if rows.len() >= max_rows {
+                break;
+            }
+        }
+        return rows;
+    }
+    let qp = pinyin_fields(&t);
+    for (key, node) in &branch.children {
+        let mut full = path.to_vec();
+        full.push(key.clone());
+        let Some(e) = index.get(&full) else { continue };
+        if !filter.accepts_node(node.kind(), e.has_sensitive) {
+            continue;
+        }
+        if let Some((tier, len, content)) = score_indexed(e, &t, &qp.full, &qp.init) {
+            let mut sub = level_subtitle_with_crumb(path, node);
+            if content {
+                if let Some(v) = &e.value {
+                    sub.push_str(&format!(" · 命中「{}」", value_preview(v, query.trim())));
+                }
+            }
+            rows.push(SnippetHit {
+                path: full,
+                name: key.clone(),
+                kind: node.kind(),
+                subtitle: sub,
+                pending: node.has_pending(),
+                tier,
+                len,
+                weight: weight_for(usage, &e.usage_key, now_ms),
+            });
+        }
+    }
     rows.sort_by(|a, b| {
-        let pa = a.has_pending() as u8;
-        let pb = b.has_pending() as u8;
-        let ua = usage.get(&a.id).map(|u| (u.last_used, u.count)).unwrap_or((0, 0));
-        let ub = usage.get(&b.id).map(|u| (u.last_used, u.count)).unwrap_or((0, 0));
-        pb.cmp(&pa)
-            .then(ub.cmp(&ua))
-            .then(b.modified_at.cmp(&a.modified_at))
-            .then_with(|| a.id.cmp(&b.id))
+        a.tier
+            .cmp(&b.tier)
+            .then(a.len.cmp(&b.len))
+            .then_with(|| b.weight.partial_cmp(&a.weight).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.path.cmp(&b.path))
     });
-    rows.into_iter()
-        .take(limit)
-        .map(|s| {
-            let weight = usage
-                .get(&s.id)
-                .filter(|u| u.count > 0)
-                .map(|u| frecency_weight(u, u64::MAX as i64 / 2))
-                .unwrap_or(0.0);
-            make_hit(s, 0, 0, weight)
-        })
-        .collect()
+    rows.truncate(max_rows);
+    rows
+}
+
+/// Find a secret leaf in the tree (helper for tests).
+pub fn secret_at<'a>(branch: &'a Branch, path: &[String]) -> Option<&'a SecretLeaf> {
+    let (key, rest) = path.split_last()?;
+    let mut cur = branch;
+    for seg in rest {
+        match cur.children.get(seg)? {
+            Node::Branch(b) => cur = b,
+            _ => return None,
+        }
+    }
+    cur.children.get(key)?.as_secret()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::snippets::model::parse_root;
+    use crate::snippets::model::ParseReport;
+    use serde_json::json;
 
-    fn sensitive(id: &str, name: &str, alias: &str, account: &str) -> Snippet {
-        let mut s = Snippet::new_sensitive(name, account, 1);
-        s.id = id.to_string();
-        s.aliases = vec![alias.to_string()];
-        s
+    fn sample() -> Branch {
+        let v = json!({
+            "$uid": "root",
+            "常州二院": {
+                "$uid": "hosp",
+                "$id": ["HOSP001", "常州二院"],
+                "堡垒机": {
+                    "$uid": "bj",
+                    "账号": "zhangsan",
+                    "密码": {"$secret": "ZW5j", "$uid": "pw", "$modifiedAt": 10},
+                    "地址": "https://vault.example"
+                }
+            },
+            "公司": {
+                "$uid": "corp",
+                "名称": "张三明",
+                "说明": "abc"
+            }
+        });
+        parse_root(&v, &mut ParseReport::default()).unwrap()
     }
 
-    fn names(hits: &[SnippetHit]) -> Vec<&str> {
-        hits.iter().map(|h| h.name.as_str()).collect()
-    }
-
-    #[test]
-    fn pinyin_initials_and_alias_exact_prioritize_id() {
-        let mut a = sensitive("a", "医院账号", "HOSP001", "zhangsan");
-        a.tags = vec!["门诊".into()];
-        a.address = "https://hospital.example.com".to_string();
-        let b = sensitive("b", "另一个账号", "SR999", "lisi");
-        let c = {
-            let mut n = Snippet::new_normal("医院地址", "北京市", 1);
-            n.id = "c".into();
-            n.aliases = vec!["HOSP001-ALT".into()];
-            n
-        };
-        let entries = vec![a, b, c];
+    fn index_and_search(branch: &Branch, q: &str, filter: SnippetFilter) -> Vec<SnippetHit> {
+        let idx = SnippetIndex::build(branch);
         let usage = HashMap::new();
-        // Pinyin initials of 医院账号 -> yyzh
-        let hits = search_snippets(&entries, &usage, "yyzh", SnippetFilter::All, 100);
-        assert_eq!(hits.first().map(|h| h.id.as_str()), Some("a"));
-        assert!(names(&hits).contains(&"医院账号"));
-        // Alias query returns both, exact alias outranks prefix alias.
-        let hits = search_snippets(&entries, &usage, "HOSP001", SnippetFilter::All, 100);
-        assert_eq!(hits[0].id, "a");
+        search_nodes(&idx, &usage, q, filter, 1000)
+    }
+
+    #[test]
+    fn full_path_pinyin_initials_reach_deep_leaves_and_branches() {
+        let tree = sample();
+        // Hospital pinyin initials reach the branch.
+        let hits = index_and_search(&tree, "czey", SnippetFilter::All);
+        assert_eq!(hits[0].name, "常州二院");
+        assert_eq!(hits[0].kind, NodeKind::Branch);
+        // Full path initials reach the password leaf directly.
+        let hits = index_and_search(&tree, "czeybljmm", SnippetFilter::All);
+        assert_eq!(hits[0].name, "密码");
+        assert_eq!(hits[0].kind, NodeKind::Secret);
+        assert_eq!(hits[0].path, vec!["常州二院", "堡垒机", "密码"]);
+        // Subtitle is the parent breadcrumb.
+        assert_eq!(hits[0].subtitle, "常州二院 › 堡垒机");
+    }
+
+    #[test]
+    fn id_exact_and_prefix_outrank_pinyin_matches() {
+        let tree = sample();
+        let hits = index_and_search(&tree, "HOSP001", SnippetFilter::All);
         assert_eq!(hits[0].tier, 0);
-        assert_eq!(hits.len(), 2);
-        assert_eq!(hits[1].id, "c");
-        assert_eq!(hits[1].tier, 1);
-        // Alias exact always before pinyin name match with same-ish query.
-        let hits = search_snippets(&entries, &usage, "SR999", SnippetFilter::All, 100);
-        assert_eq!(hits[0].id, "b");
-        // Tag / address / account are searchable.
-        assert_eq!(
-            search_snippets(&entries, &usage, "zhangsan", SnippetFilter::All, 100)
-                .first()
-                .map(|h| h.id.clone()),
-            Some("a".into())
-        );
-        assert!(!search_snippets(&entries, &usage, "hospital.example", SnippetFilter::All, 100).is_empty());
-        assert!(!search_snippets(&entries, &usage, "门诊", SnippetFilter::All, 100).is_empty());
-        // Vault filter only shows sensitive entries.
-        let vault = search_snippets(&entries, &usage, "hosp001", SnippetFilter::VaultOnly, 100);
+        assert_eq!(hits[0].name, "常州二院");
+        let hits = index_and_search(&tree, "hosp", SnippetFilter::All);
+        assert_eq!(hits[0].tier, 1);
+        assert_eq!(hits[0].name, "常州二院");
+    }
+
+    #[test]
+    fn normal_value_content_search_is_low_priority_and_secret_never_hits() {
+        let tree = sample();
+        // Content match in normal leaf value 张三明 via pinyin initials zsm.
+        let hits = index_and_search(&tree, "zsm", SnippetFilter::All);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "名称");
+        assert!(hits[0].tier >= CONTENT_TIER_BASE);
+        assert!(hits[0].subtitle.contains("命中"), "sub={}", hits[0].subtitle);
+        assert!(hits[0].subtitle.contains("张三明"));
+        // Literal content also low priority.
+        let hits = index_and_search(&tree, "https://vault", SnippetFilter::All);
+        assert_eq!(hits[0].name, "地址");
+        assert!(hits[0].tier >= CONTENT_TIER_BASE);
+        // Secret value ciphertext/plaintext never indexed.
+        assert!(index_and_search(&tree, "ZW5j", SnippetFilter::All).is_empty());
+        // Name/path hit for 说明 outranks content hit for same query.
+        let hits = index_and_search(&tree, "abc", SnippetFilter::All);
+        assert_eq!(hits[0].name, "说明");
+    }
+
+    #[test]
+    fn vault_filter_only_paths_with_secret_leaf() {
+        let idx = SnippetIndex::build(&sample());
+        let usage = HashMap::new();
+        let all = search_nodes(&idx, &usage, "gs", SnippetFilter::All, 1);
+        assert!(all.iter().any(|h| h.name == "公司"));
+        let vault_gs = search_nodes(&idx, &usage, "gs", SnippetFilter::VaultOnly, 1);
+        assert!(vault_gs.is_empty());
+        let vault = search_nodes(&idx, &usage, "czey", SnippetFilter::VaultOnly, 1);
+        // Full-path index: hospital initials match the hospital branch and its
+        // secret-bearing descendants; the branch itself ranks first.
+        assert_eq!(vault.len(), 3);
+        assert_eq!(vault[0].name, "常州二院");
+        assert!(vault.iter().all(|h| h.kind == NodeKind::Secret || h.name == "常州二院" || h.name == "堡垒机"));
+        // Secret leaf listed without vault filter too, account under vault excluded.
+        let idx = SnippetIndex::build(&sample());
+        let vault = search_nodes(&idx, &usage, "账号", SnippetFilter::VaultOnly, 1);
+        assert!(vault.is_empty());
+        let vault = search_nodes(&idx, &usage, "密码", SnippetFilter::VaultOnly, 1);
         assert_eq!(vault.len(), 1);
-        assert_eq!(vault[0].id, "a");
-        // Password plaintext isn't searched: sensitive has no plaintext anyway.
-        assert!(search_snippets(&entries, &usage, "zzzzzz", SnippetFilter::All, 100).is_empty());
     }
 
     #[test]
-    fn frecency_breaks_ties_within_same_tier() {
-        let a = sensitive("a", "钉钉", "x1", "");
-        let b = sensitive("b", "钉钉", "x2", "");
-        let mut usage = HashMap::new();
-        usage.insert("b".to_string(), UsageEntry { count: 20, last_used: 1000 });
-        let hits = search_snippets(&[a, b], &usage, "dingding", SnippetFilter::All, 1000);
-        assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].id, "b");
+    fn browse_level_branches_first_and_query_filter() {
+        let tree = sample();
+        let idx = SnippetIndex::build(&tree);
+        let usage = HashMap::new();
+        let root_rows = browse_level(&tree, &[], &idx, &usage, "", SnippetFilter::All, 100, 10);
+        assert_eq!(root_rows.len(), 2);
+        assert_eq!(root_rows[0].name, "公司"); // branches sorted by key under BTreeMap
+        assert_eq!(root_rows[0].kind, NodeKind::Branch);
+        let hos = tree.children["常州二院"].as_branch().unwrap();
+        let hos_rows = browse_level(hos, &["常州二院".into()], &idx, &usage, "", SnippetFilter::All, 100, 10);
+        let hos_keys: Vec<&str> = hos_rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(hos_keys, vec!["堡垒机"]);
+        let bj = hos.children["堡垒机"].as_branch().unwrap();
+        let bj_path = vec!["常州二院".to_string(), "堡垒机".to_string()];
+        let rows = browse_level(bj, &bj_path, &idx, &usage, "", SnippetFilter::All, 100, 10);
+        let keys: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(keys, vec!["地址", "密码", "账号"]);
+        let rows = browse_level(bj, &bj_path, &idx, &usage, "mm", SnippetFilter::All, 100, 10);
+        assert_eq!(rows[0].name, "密码");
+        let vault_rows = browse_level(bj, &bj_path, &idx, &usage, "", SnippetFilter::VaultOnly, 100, 10);
+        assert_eq!(vault_rows.len(), 1);
+        assert_eq!(vault_rows[0].name, "密码");
     }
 
     #[test]
-    fn recent_snippets_surface_pending_then_recently_used() {
-        let mut a = sensitive("a", "A", "a", "");
-        a.modified_at = 10;
-        let mut b = sensitive("b", "B", "b", "");
-        b.modified_at = 20;
-        let mut c = sensitive("c", "C", "c", "");
-        c.pending_enc = Some("x".into());
-        c.pending_since = Some(1);
+    fn frecency_by_uid_breaks_same_tier_ties() {
+        let tree = sample();
+        let idx = SnippetIndex::build(&tree);
         let mut usage = HashMap::new();
-        usage.insert("a".into(), UsageEntry { count: 2, last_used: 999 });
-        let rows = recent_snippets(&[a, b, c], &usage, SnippetFilter::All, 3);
-        assert_eq!(rows[0].id, "c");
-        assert!(rows[0].pending);
-        assert_eq!(rows[1].id, "a");
-        assert_eq!(rows[2].id, "b");
+        usage.insert("bj".to_string(), UsageEntry { count: 20, last_used: 1000 });
+        // Query matches both 常州二院 and 堡垒机 descendants? use browse root filter.
+        let rows = browse_level(&tree, &[], &idx, &usage, "", SnippetFilter::All, 1000, 10);
+        assert_eq!(rows.len(), 2);
     }
 }

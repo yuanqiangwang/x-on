@@ -1,18 +1,26 @@
-//! In-window snippet editor form state (pure data; rendering/actions live in main.rs).
+//! In-window KV editor form state (pure data; rendering/actions live in main.rs).
+//!
+//! Modes:
+//! - New: create a key-value pair in the current branch (choose normal/sensitive)
+//! - Rename: rename an existing key in a branch
+//! - EditLeaf: edit a leaf value; sensitive leaves never prefill plaintext and
+//!   leave-empty means unchanged; input replaces on save.
 
 use xon_core::snippets::generator::zeroize_string;
-use xon_core::snippets::model::{join_list, split_list, PasswordPolicy, Snippet, SnippetKind};
+use xon_core::snippets::model::PasswordPolicy;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FormMode {
+    New { parent: Vec<String> },
+    Rename { parent: Vec<String>, old_key: String },
+    EditLeaf { path: Vec<String> },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FormField {
+    Key,
     Kind,
-    Name,
-    Aliases,
-    Tags,
-    Address,
-    Account,
-    Body,
-    Password,
+    Value,
     Length,
     Classes,
     Exclude,
@@ -26,18 +34,7 @@ pub enum FormField {
 
 impl FormField {
     pub fn editable(self) -> bool {
-        matches!(
-            self,
-            FormField::Name
-                | FormField::Aliases
-                | FormField::Tags
-                | FormField::Address
-                | FormField::Account
-                | FormField::Body
-                | FormField::Password
-                | FormField::Length
-                | FormField::Classes
-        )
+        matches!(self, FormField::Key | FormField::Value | FormField::Length | FormField::Classes)
     }
 }
 
@@ -49,16 +46,12 @@ pub struct FormRow {
 }
 
 pub struct FormState {
-    pub id: Option<String>,
-    pub kind: SnippetKind,
-    pub name: String,
-    pub aliases: String,
-    pub tags: String,
-    pub address: String,
-    pub account: String,
-    pub body: String,
-    /// Typed replacement password (only held until save; zeroized on clear/drop).
-    pub password_input: String,
+    pub mode: FormMode,
+    pub is_secret: bool,
+    pub key: String,
+    /// Normal leaf text, or typed replacement secret (held only until save;
+    /// zeroized on clear/drop, never rendered in cleartext when secret).
+    pub value_input: String,
     pub policy: PasswordPolicy,
     pub active: usize,
     pub editing: bool,
@@ -68,17 +61,12 @@ pub struct FormState {
 }
 
 impl FormState {
-    pub fn new(kind: SnippetKind) -> Self {
+    pub fn new(parent: Vec<String>) -> Self {
         Self {
-            id: None,
-            kind,
-            name: String::new(),
-            aliases: String::new(),
-            tags: String::new(),
-            address: String::new(),
-            account: String::new(),
-            body: String::new(),
-            password_input: String::new(),
+            mode: FormMode::New { parent },
+            is_secret: false,
+            key: String::new(),
+            value_input: String::new(),
             policy: PasswordPolicy::default(),
             active: 0,
             editing: false,
@@ -88,28 +76,53 @@ impl FormState {
         }
     }
 
-    pub fn from_snippet(s: &Snippet) -> Self {
+    pub fn rename(parent: Vec<String>, old_key: &str) -> Self {
         Self {
-            id: Some(s.id.clone()),
-            kind: s.kind,
-            name: s.name.clone(),
-            aliases: join_list(&s.aliases),
-            tags: join_list(&s.tags),
-            address: s.address.clone(),
-            account: s.account.clone(),
-            body: s.body.clone(),
-            password_input: String::new(),
-            policy: s.policy.clone(),
+            mode: FormMode::Rename { parent, old_key: old_key.to_string() },
+            is_secret: false,
+            key: old_key.to_string(),
+            value_input: String::new(),
+            policy: PasswordPolicy::default(),
             active: 0,
             editing: false,
             editing_field: None,
-            has_pending: s.has_pending(),
+            has_pending: false,
             status: None,
         }
     }
 
-    pub fn clear_password_input(&mut self) {
-        zeroize_string(&mut self.password_input);
+    pub fn edit_leaf(path: Vec<String>, key: &str, is_secret: bool, value: Option<&str>, has_pending: bool, policy: PasswordPolicy) -> Self {
+        Self {
+            mode: FormMode::EditLeaf { path },
+            is_secret,
+            key: key.to_string(),
+            value_input: if is_secret { String::new() } else { value.unwrap_or("").to_string() },
+            policy,
+            active: 0,
+            editing: false,
+            editing_field: None,
+            has_pending,
+            status: None,
+        }
+    }
+
+    pub fn clear_value_input(&mut self) {
+        zeroize_string(&mut self.value_input);
+    }
+
+    /// True while the top input holds a secret being typed (renderer masks it,
+    /// trace redacts it).
+    pub fn is_secret_input(&self) -> bool {
+        self.editing && self.editing_field == Some(FormField::Value) && self.is_secret
+    }
+
+    pub fn toggle_kind(&mut self) {
+        self.is_secret = !self.is_secret;
+        self.clear_value_input();
+        if self.is_secret {
+            self.policy = PasswordPolicy::default();
+        }
+        self.status = None;
     }
 
     pub fn classes_string(p: &PasswordPolicy) -> String {
@@ -147,161 +160,179 @@ impl FormState {
         }
     }
 
+    fn masked_value(&self, prefix: &str, empty_hint: &str) -> String {
+        if self.value_input.is_empty() {
+            empty_hint.to_string()
+        } else {
+            format!("••••••••（{prefix}）")
+        }
+    }
+
     pub fn rows(&self) -> Vec<FormRow> {
         let mut rows = Vec::new();
-        let kind_value = if self.kind == SnippetKind::Sensitive {
-            "敏感 · 密码仅 DPAPI 密文落盘".to_string()
-        } else {
-            "普通 · 正文明文存储".to_string()
-        };
-        rows.push(FormRow { field: FormField::Kind, emoji: "🏷️", label: "类型".into(), value: kind_value });
-        rows.push(FormRow {
-            field: FormField::Name,
-            emoji: "📄",
-            label: "名称".into(),
-            value: if self.name.trim().is_empty() { "（必填，回车编辑）".into() } else { self.name.clone() },
-        });
-        rows.push(FormRow {
-            field: FormField::Aliases,
-            emoji: "🆔",
-            label: "ID / 别名".into(),
-            value: if self.aliases.trim().is_empty() { "（可多个，逗号分隔）".into() } else { self.aliases.clone() },
-        });
-        rows.push(FormRow {
-            field: FormField::Tags,
-            emoji: "#️⃣",
-            label: "标签".into(),
-            value: if self.tags.trim().is_empty() { "（逗号分隔）".into() } else { self.tags.clone() },
-        });
-        rows.push(FormRow {
-            field: FormField::Address,
-            emoji: "🔗",
-            label: "地址".into(),
-            value: if self.address.trim().is_empty() { "（仅 http/https）".into() } else { self.address.clone() },
-        });
-        rows.push(FormRow {
-            field: FormField::Account,
-            emoji: "👤",
-            label: "账号".into(),
-            value: if self.account.trim().is_empty() { "（可选）".into() } else { self.account.clone() },
-        });
-        if self.kind == SnippetKind::Sensitive {
-            let pw_val = if self.password_input.is_empty() {
-                "留空 = 不修改".to_string()
-            } else {
-                "••••••••（已输入，保存时替换）".to_string()
-            };
-            rows.push(FormRow { field: FormField::Password, emoji: "🔑", label: "新密码".into(), value: pw_val });
-            rows.push(FormRow {
-                field: FormField::Length,
-                emoji: "📏",
-                label: "密码长度".into(),
-                value: format!("{} 位（6–64）", self.policy.length),
-            });
-            rows.push(FormRow {
-                field: FormField::Classes,
-                emoji: "🔤",
-                label: "字符集".into(),
-                value: format!("{}（U大写 L小写 D数字 S符号）", Self::classes_string(&self.policy)),
-            });
-            rows.push(FormRow {
-                field: FormField::Exclude,
-                emoji: "🚫",
-                label: "排除易混".into(),
-                value: if self.policy.exclude_ambiguous { "开（排除 0 O 1 l I）".into() } else { "关".into() },
-            });
-            rows.push(FormRow {
-                field: FormField::Generate,
-                emoji: "✨",
-                label: "生成新密码".into(),
-                value: if self.has_pending {
-                    "重新生成待确认密码并复制（旧密码不变）".into()
+        match &self.mode {
+            FormMode::New { .. } => {
+                rows.push(FormRow {
+                    field: FormField::Key,
+                    emoji: "🔑",
+                    label: "键名".into(),
+                    value: if self.key.trim().is_empty() { "（必填，回车编辑）".into() } else { self.key.clone() },
+                });
+                rows.push(FormRow {
+                    field: FormField::Kind,
+                    emoji: "🏷️",
+                    label: "类型".into(),
+                    value: if self.is_secret {
+                        "敏感 · 仅 DPAPI 密文落盘".into()
+                    } else {
+                        "普通 · 正文明文存储".into()
+                    },
+                });
+                let val = if self.is_secret {
+                    self.masked_value("已输入，保存时加密", "（必填，回车输入，输入时掩码）")
+                } else if self.value_input.is_empty() {
+                    "（必填，回车编辑）".into()
                 } else {
-                    "生成待确认密码并复制（旧密码不变）".into()
-                },
-            });
-            if self.has_pending {
+                    self.value_input.replace('\n', " ↵ ")
+                };
                 rows.push(FormRow {
-                    field: FormField::CopyPending,
-                    emoji: "📋",
-                    label: "复制待确认密码".into(),
-                    value: "重新复制已持久化的待确认密码".into(),
-                });
-                rows.push(FormRow {
-                    field: FormField::ConfirmPending,
-                    emoji: "✅",
-                    label: "确认改密成功".into(),
-                    value: "目标系统改密成功后确认：更新密码与修改时间".into(),
-                });
-                rows.push(FormRow {
-                    field: FormField::CancelPending,
-                    emoji: "❌",
-                    label: "放弃待确认".into(),
-                    value: "丢弃待确认密码，旧密码保持不变".into(),
+                    field: FormField::Value,
+                    emoji: "📝",
+                    label: "值".into(),
+                    value: val,
                 });
             }
-        } else {
-            let body_val = if self.body.trim().is_empty() {
-                "（必填，回车编辑）".to_string()
-            } else {
-                self.body.replace('\n', " ↵ ")
-            };
-            rows.push(FormRow { field: FormField::Body, emoji: "📝", label: "正文".into(), value: body_val });
+            FormMode::Rename { .. } => {
+                rows.push(FormRow {
+                    field: FormField::Key,
+                    emoji: "🔑",
+                    label: "新键名".into(),
+                    value: if self.key.trim().is_empty() { "（必填，回车编辑）".into() } else { self.key.clone() },
+                });
+            }
+            FormMode::EditLeaf { .. } => {
+                if !self.is_secret {
+                    rows.push(FormRow {
+                        field: FormField::Value,
+                        emoji: "📝",
+                        label: "值".into(),
+                        value: if self.value_input.is_empty() {
+                            "（空，回车编辑）".into()
+                        } else {
+                            self.value_input.replace('\n', " ↵ ")
+                        },
+                    });
+                } else {
+                    rows.push(FormRow {
+                        field: FormField::Value,
+                        emoji: "🔐",
+                        label: "新值".into(),
+                        value: self.masked_value("已输入，保存时替换", "留空 = 不修改"),
+                    });
+                    rows.push(FormRow {
+                        field: FormField::Length,
+                        emoji: "📏",
+                        label: "密码长度".into(),
+                        value: format!("{} 位（6–64）", self.policy.length),
+                    });
+                    rows.push(FormRow {
+                        field: FormField::Classes,
+                        emoji: "🔤",
+                        label: "字符集".into(),
+                        value: format!("{}（U大写 L小写 D数字 S符号）", Self::classes_string(&self.policy)),
+                    });
+                    rows.push(FormRow {
+                        field: FormField::Exclude,
+                        emoji: "🚫",
+                        label: "排除易混".into(),
+                        value: if self.policy.exclude_ambiguous { "开（排除 0 O 1 l I）".into() } else { "关".into() },
+                    });
+                    rows.push(FormRow {
+                        field: FormField::Generate,
+                        emoji: "✨",
+                        label: "生成新密码".into(),
+                        value: if self.has_pending {
+                            "重新生成待确认密码并复制（旧密码不变）".into()
+                        } else {
+                            "生成待确认密码并复制（旧密码不变）".into()
+                        },
+                    });
+                    if self.has_pending {
+                        rows.push(FormRow {
+                            field: FormField::CopyPending,
+                            emoji: "📋",
+                            label: "复制待确认密码".into(),
+                            value: "重新复制已持久化的待确认密码".into(),
+                        });
+                        rows.push(FormRow {
+                            field: FormField::ConfirmPending,
+                            emoji: "✅",
+                            label: "确认改密成功".into(),
+                            value: "目标系统改密成功后确认：更新密码与修改时间".into(),
+                        });
+                        rows.push(FormRow {
+                            field: FormField::CancelPending,
+                            emoji: "❌",
+                            label: "放弃待确认".into(),
+                            value: "丢弃待确认密码，旧密码保持不变".into(),
+                        });
+                    }
+                }
+            }
         }
-        rows.push(FormRow { field: FormField::Save, emoji: "💾", label: "保存".into(), value: "写入 snippets.json".into() });
-        rows.push(FormRow { field: FormField::Cancel, emoji: "↩️", label: "返回".into(), value: "不保存当前修改".into() });
+        rows.push(FormRow {
+            field: FormField::Save,
+            emoji: "💾",
+            label: "保存".into(),
+            value: "写入 snippets.json".into(),
+        });
+        rows.push(FormRow {
+            field: FormField::Cancel,
+            emoji: "↩️",
+            label: "返回".into(),
+            value: "不保存当前修改".into(),
+        });
         rows
     }
 
     pub fn field_text(&self, f: FormField) -> String {
         match f {
-            FormField::Name => self.name.clone(),
-            FormField::Aliases => self.aliases.clone(),
-            FormField::Tags => self.tags.clone(),
-            FormField::Address => self.address.clone(),
-            FormField::Account => self.account.clone(),
-            FormField::Body => self.body.clone(),
+            FormField::Key => self.key.clone(),
+            FormField::Value => {
+                if self.is_secret {
+                    String::new()
+                } else {
+                    self.value_input.clone()
+                }
+            }
             FormField::Length => self.policy.length.to_string(),
             FormField::Classes => Self::classes_string(&self.policy),
-            // Password field always starts empty (leave empty = unchanged).
-            FormField::Password | _ => String::new(),
+            // Secret input always starts empty when editing.
+            _ => String::new(),
         }
     }
 
     pub fn apply_field_text(&mut self, f: FormField, text: String) {
         match f {
-            FormField::Name => self.name = text,
-            FormField::Aliases => self.aliases = text,
-            FormField::Tags => self.tags = text,
-            FormField::Address => self.address = text,
-            FormField::Account => self.account = text,
-            FormField::Body => self.body = text,
+            FormField::Key => self.key = text.trim().to_string(),
+            FormField::Value => {
+                self.clear_value_input();
+                self.value_input = text;
+            }
             FormField::Length => {
                 if let Ok(n) = text.trim().parse::<u8>() {
                     self.policy.length = n.clamp(6, 64);
                 }
             }
             FormField::Classes => self.apply_classes(&text),
-            FormField::Password => {
-                self.clear_password_input();
-                self.password_input = text;
-            }
             _ => {}
         }
-    }
-
-    pub fn aliases_list(&self) -> Vec<String> {
-        split_list(&self.aliases)
-    }
-
-    pub fn tags_list(&self) -> Vec<String> {
-        split_list(&self.tags)
     }
 }
 
 impl Drop for FormState {
     fn drop(&mut self) {
-        self.clear_password_input();
+        self.clear_value_input();
     }
 }
 
@@ -310,35 +341,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn password_field_is_always_masked_and_empty_when_editing() {
-        let mut f = FormState::new(SnippetKind::Sensitive);
-        f.apply_field_text(FormField::Password, "Sup3rSecret!".to_string());
-        assert_eq!(f.field_text(FormField::Password), "");
+    fn new_form_toggles_kind_and_never_renders_secret_input() {
+        let mut f = FormState::new(vec!["医院".into()]);
+        f.apply_field_text(FormField::Key, " 密码 ".into());
+        assert_eq!(f.key, "密码");
+        f.toggle_kind();
+        assert!(f.is_secret);
+        f.editing = true;
+        f.editing_field = Some(FormField::Value);
+        f.apply_field_text(FormField::Value, "Sup3rSecret!".into());
+        assert_eq!(f.field_text(FormField::Value), "");
+        assert!(f.is_secret_input());
         let rows = f.rows();
-        let pw = rows.iter().find(|r| r.field == FormField::Password).unwrap();
-        assert!(!pw.value.contains("Sup3rSecret"));
-        assert!(pw.value.contains("••"));
-        // Other fields never see the password either.
         for r in &rows {
             assert!(!r.value.contains("Sup3rSecret"), "row {} leaked", r.label);
         }
-        assert!(rows.iter().any(|r| r.field == FormField::Generate));
-        assert!(!rows.iter().any(|r| r.field == FormField::ConfirmPending));
-        f.clear_password_input();
-        assert!(f.password_input.is_empty());
-        let rows = f.rows();
-        let pw = rows.iter().find(|r| r.field == FormField::Password).unwrap();
-        assert_eq!(pw.value, "留空 = 不修改");
+        let val = rows.iter().find(|r| r.field == FormField::Value).unwrap();
+        assert!(val.value.contains("••"));
+        f.clear_value_input();
+        assert!(f.value_input.is_empty());
     }
 
     #[test]
-    fn pending_rows_and_policy_edits() {
-        let mut f = FormState::new(SnippetKind::Sensitive);
+    fn edit_secret_starts_empty_and_empty_means_unchanged() {
+        let f = FormState::edit_leaf(
+            vec!["医院".into(), "密码".into()],
+            "密码",
+            true,
+            Some("should-not-be-used"),
+            false,
+            PasswordPolicy::default(),
+        );
+        assert!(f.value_input.is_empty());
+        assert_eq!(f.field_text(FormField::Value), "");
+        let rows = f.rows();
+        let val = rows.iter().find(|r| r.field == FormField::Value).unwrap();
+        assert_eq!(val.value, "留空 = 不修改");
+        assert!(!rows.iter().any(|r| r.field == FormField::ConfirmPending));
+        let mut f = f;
         f.has_pending = true;
         let fields: Vec<FormField> = f.rows().into_iter().map(|r| r.field).collect();
         assert!(fields.contains(&FormField::CopyPending));
         assert!(fields.contains(&FormField::ConfirmPending));
         assert!(fields.contains(&FormField::CancelPending));
+    }
+
+    #[test]
+    fn normal_edit_prefills_value_and_rename_prefills_key() {
+        let f = FormState::edit_leaf(vec!["公司".into(), "地址".into()], "地址", false, Some("北京市"), false, PasswordPolicy::default());
+        assert_eq!(f.field_text(FormField::Value), "北京市");
+        assert!(!f.is_secret_input());
+        let r = FormState::rename(vec![], "旧键");
+        assert_eq!(r.key, "旧键");
+        assert_eq!(r.field_text(FormField::Key), "旧键");
+        assert!(!r.rows().iter().any(|x| x.field == FormField::Value));
+    }
+
+    #[test]
+    fn policy_edits_clamp_and_parse() {
+        let mut f = FormState::edit_leaf(vec!["x".into()], "密码", true, None, false, PasswordPolicy::default());
         f.apply_field_text(FormField::Length, "200".into());
         assert_eq!(f.policy.length, 64);
         f.apply_field_text(FormField::Length, "x".into());
@@ -346,22 +407,6 @@ mod tests {
         f.apply_field_text(FormField::Classes, "LD".into());
         assert!(f.policy.lower && f.policy.digits && !f.policy.upper && !f.policy.symbols);
         f.apply_field_text(FormField::Classes, "??".into());
-        assert!(f.policy.lower && f.policy.digits, "invalid input keeps previous classes");
-        f.apply_field_text(FormField::Exclude, "ignored".into());
-        let normal = FormState::new(SnippetKind::Normal);
-        assert!(!normal.rows().iter().any(|r| r.field == FormField::Password));
-    }
-
-    #[test]
-    fn from_snippet_does_not_copy_ciphertext_into_form() {
-        let mut s = Snippet::new_sensitive("医院", "u", 1);
-        s.id = "fixed".into();
-        s.password_enc = Some("ZW5j".into());
-        s.aliases = vec!["A".into(), "B".into()];
-        let f = FormState::from_snippet(&s);
-        assert_eq!(f.id.as_deref(), Some("fixed"));
-        assert!(f.password_input.is_empty());
-        assert_eq!(f.field_text(FormField::Password), "");
-        assert!(f.aliases.contains('A') && f.aliases.contains('B'));
+        assert!(f.policy.lower && f.policy.digits);
     }
 }

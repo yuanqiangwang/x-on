@@ -145,7 +145,6 @@ mod tests {
     fn pending_password_persists_with_real_dpapi_across_reload() {
         use std::path::PathBuf;
         use xon_core::snippets::crypto::PlainSecret;
-        use xon_core::snippets::model::Snippet;
         use xon_core::snippets::{Book, JsonSnippetStorage, LoadReport, StoredDoc};
         let dir: PathBuf = std::env::temp_dir().join(format!("xon-snip-dpapi-pending-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -153,28 +152,27 @@ mod tests {
         let sealer = DpapiSealer;
         let mut rng = || random_key_32().unwrap();
         let mut book = Book::from_doc(StoredDoc::default(), &sealer, &mut LoadReport::default());
-        let s = Snippet::new_sensitive("银行", "acct", 100);
-        let id = s.id.clone();
-        book.entries.push(s);
-        book.set_password(&id, &PlainSecret::from_str("old-dpapi-secret"), &sealer, 100, &mut rng).unwrap();
-        book.begin_pending(&id, &PlainSecret::from_str("new-dpapi-secret"), &sealer, 200, &mut rng).unwrap();
-        assert_eq!(book.find(&id).unwrap().modified_at, 100, "pending must not touch modified_at");
+        let path = vec!["银行".to_string(), "密码".to_string()];
+        book.ensure_branch_path(&path[..1]).unwrap();
+        book.create_secret_leaf(&path, &PlainSecret::from_str("old-dpapi-secret"), &sealer, 100, &mut rng).unwrap();
+        book.begin_pending(&path, &PlainSecret::from_str("new-dpapi-secret"), &sealer, 200, &mut rng).unwrap();
+        assert_eq!(book.secret_at(&path).unwrap().modified_at, 100, "pending must not touch modified_at");
         book.save(&storage).unwrap();
         let file = std::fs::read_to_string(storage.path()).unwrap();
         assert!(!file.contains("old-dpapi-secret") && !file.contains("new-dpapi-secret"));
         // Simulate process restart: only the JSON file survives.
         let (mut reloaded, report) = Book::load(&storage, &sealer);
         assert!(!report.has_problems(), "report={report:?}");
-        assert!(reloaded.find(&id).unwrap().has_pending());
-        assert_eq!(reloaded.decrypt_password(&id, &sealer).unwrap().as_str().unwrap(), "old-dpapi-secret");
-        assert_eq!(reloaded.decrypt_pending(&id, &sealer).unwrap().as_str().unwrap(), "new-dpapi-secret");
-        reloaded.confirm_pending(&id, &sealer, 300, &mut rng).unwrap();
+        assert!(reloaded.secret_at(&path).unwrap().pending_enc.is_some());
+        assert_eq!(reloaded.decrypt_value(&path, &sealer).unwrap().as_str().unwrap(), "old-dpapi-secret");
+        assert_eq!(reloaded.decrypt_pending(&path, &sealer).unwrap().as_str().unwrap(), "new-dpapi-secret");
+        reloaded.confirm_pending(&path, &sealer, 300, &mut rng).unwrap();
         reloaded.save(&storage).unwrap();
         let (after, report) = Book::load(&storage, &sealer);
         assert!(!report.has_problems());
-        assert!(!after.find(&id).unwrap().has_pending());
-        assert_eq!(after.find(&id).unwrap().modified_at, 300);
-        assert_eq!(after.decrypt_password(&id, &sealer).unwrap().as_str().unwrap(), "new-dpapi-secret");
+        assert!(after.secret_at(&path).unwrap().pending_enc.is_none());
+        assert_eq!(after.secret_at(&path).unwrap().modified_at, 300);
+        assert_eq!(after.decrypt_value(&path, &sealer).unwrap().as_str().unwrap(), "new-dpapi-secret");
         // Move/delete the directory: Make sure no plaintext temp leftovers are inside.
         let leftovers: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()

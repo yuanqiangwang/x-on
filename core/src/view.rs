@@ -8,10 +8,11 @@ use crate::config::MaterialPref;
 use crate::layout::logical_height;
 use crate::matcher::AppMatcher;
 use crate::slash::{filter_commands, filter_options, CommandAction, CommandDef};
-use crate::snippets::model::{Snippet, SnippetKind};
-use crate::snippets::search::{recent_snippets, search_snippets, SnippetFilter, SnippetHit};
-use crate::usage::UsageEntry;
-use std::collections::HashMap;
+use crate::snippets::model::NodeKind;
+use crate::snippets::search::{
+    browse_level, search_nodes, SnippetFilter, SnippetHit,
+};
+use crate::snippets::storage::Book;
 use crate::system::system_emoji;
 use crate::AppInfo;
 
@@ -33,15 +34,18 @@ pub enum ViewAction {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnippetRef {
-    pub id: String,
-    pub kind: SnippetKind,
+    pub path: Vec<String>,
+    pub kind: NodeKind,
 }
 
-/// Snippet metadata view passed by the app when `snippets_enabled` is on.
+/// Snippet library context passed by the app when `snippets_enabled` is on.
 /// `None` in `ViewParams` means the zero-cost disabled path.
 pub struct SnippetContext<'a> {
-    pub entries: &'a [Snippet],
-    pub usage: &'a HashMap<String, UsageEntry>,
+    pub book: &'a Book,
+    /// Current navigation path (empty = root).
+    pub path: &'a [String],
+    /// Active browse filter (`/vault` carries VaultOnly into entered branches).
+    pub filter: SnippetFilter,
     pub now_ms: i64,
 }
 
@@ -71,7 +75,7 @@ pub struct FooterView {
     /// True only while the Acrylic material row is selected under `/theme`:
     /// the footer then advertises that ←/→ adjusts the opacity preview.
     pub acrylic_adjust: bool,
-    /// True when the selected row is a snippet (footer shows paste/edit hints).
+    /// True when the selected row is a snippet row (footer shows snippet hints).
     pub snippet_selected: bool,
     /// In-window editor form mode (footer shows form key hints).
     pub form_mode: bool,
@@ -111,11 +115,11 @@ pub struct ViewParams<'a> {
     pub has_icon: &'a dyn Fn(&str) -> bool,
     /// Effective Acrylic concentration shown in the dynamic Acrylic row label, in percent.
     pub acrylic_percent: u32,
-    /// Enabled snippet library metadata; `None` when disabled (zero path).
+    /// Enabled snippet library context; `None` when disabled (zero path).
     pub snippets: Option<&'a SnippetContext<'a>>,
 }
 
-fn parse_snippet_scope(q: &str) -> Option<(SnippetFilter, &str)> {
+pub fn parse_snippet_scope(q: &str) -> Option<(SnippetFilter, &str)> {
     if let Some(rest) = q.strip_prefix("/snip") {
         if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
             return Some((SnippetFilter::All, rest.trim_start()));
@@ -137,9 +141,9 @@ fn snippet_row(i: usize, hit: &SnippetHit, selected: bool, hover: bool) -> ViewR
         sub_current: hit.pending,
         selected,
         hover,
-        avatar: Some(AvatarSpec::Emoji(if hit.kind == SnippetKind::Sensitive { "🔒" } else { "📋" }.to_string())),
+        avatar: Some(AvatarSpec::Emoji(hit.kind.emoji().to_string())),
         is_note: false,
-        action: ViewAction::Snippet(SnippetRef { id: hit.id.clone(), kind: hit.kind }),
+        action: ViewAction::Snippet(SnippetRef { path: hit.path.clone(), kind: hit.kind }),
     }
 }
 
@@ -254,6 +258,43 @@ fn note_row(text: &str) -> ViewRow {
     }
 }
 
+fn snippet_level_view(
+    p: &ViewParams<'_>,
+    ctx: &SnippetContext<'_>,
+    filter: SnippetFilter,
+    query: &str,
+    in_slash: bool,
+) -> ViewState {
+    let branch = ctx.book.branch_at(ctx.path).unwrap_or(&ctx.book.root);
+    let effective_path: &[String] = if ctx.book.branch_at(ctx.path).is_some() { ctx.path } else { &[] };
+    let hits = browse_level(
+        branch,
+        effective_path,
+        &ctx.book.index,
+        &ctx.book.usage,
+        query,
+        filter,
+        ctx.now_ms,
+        p.max_rows,
+    );
+    let note = if hits.is_empty() {
+        if ctx.book.root.children.is_empty() {
+            Some("暂无片段 · Ctrl+N 新建 / 托盘导入".to_string())
+        } else if !query.trim().is_empty() {
+            Some("当前层无匹配 · Esc 返回上层".to_string())
+        } else if !effective_path.is_empty() {
+            Some("空分支 · Ctrl+N 在此新建".to_string())
+        } else if filter == SnippetFilter::VaultOnly {
+            Some("该范围暂无条目".to_string())
+        } else {
+            Some("暂无片段 · Ctrl+N 新建 / 托盘导入".to_string())
+        }
+    } else {
+        None
+    };
+    snippet_view(p, hits, note, in_slash)
+}
+
 pub fn derive_view(p: &ViewParams<'_>) -> ViewState {
     let slash_owned = p.query.strip_prefix('/');
     let mut active_cmd = p.active_cmd.map(str::to_string);
@@ -265,35 +306,28 @@ pub fn derive_view(p: &ViewParams<'_>) -> ViewState {
 
     if let Some(ctx) = p.snippets {
         if let Some((filter, rest)) = parse_snippet_scope(p.query) {
-            let hits: Vec<SnippetHit> = if rest.trim().is_empty() {
-                recent_snippets(ctx.entries, ctx.usage, filter, p.max_rows)
-            } else {
-                search_snippets(ctx.entries, ctx.usage, rest, filter, ctx.now_ms)
-                    .into_iter()
-                    .take(p.max_rows)
-                    .collect()
-            };
-            let note = if hits.is_empty() {
-                if rest.trim().is_empty() {
-                    Some(
-                        if ctx.entries.is_empty() {
-                            "暂无片段 · Ctrl+N 新建 / 托盘导入".to_string()
-                        } else {
-                            "该范围暂无条目".to_string()
-                        },
-                    )
-                } else {
-                    Some("无匹配片段 · 试试拼音、ID 或标签".to_string())
-                }
-            } else {
-                None
-            };
+            if rest.trim().is_empty() {
+                return snippet_level_view(p, ctx, filter, "", true);
+            }
+            let hits: Vec<SnippetHit> = search_nodes(
+                &ctx.book.index,
+                &ctx.book.usage,
+                rest,
+                filter,
+                ctx.now_ms,
+            )
+            .into_iter()
+            .take(p.max_rows)
+            .collect();
+            let note = if hits.is_empty() { Some("无匹配片段 · 试试拼音、ID 或路径".to_string()) } else { None };
             return snippet_view(p, hits, note, true);
         }
-        if p.query.trim().is_empty() {
-            let hits = recent_snippets(ctx.entries, ctx.usage, SnippetFilter::All, p.max_rows);
-            if !hits.is_empty() {
-                return snippet_view(p, hits, None, false);
+        if !p.query.starts_with('/') {
+            if !ctx.path.is_empty() && ctx.book.branch_at(ctx.path).is_some() {
+                return snippet_level_view(p, ctx, ctx.filter, p.query, false);
+            }
+            if p.query.trim().is_empty() {
+                return snippet_level_view(p, ctx, ctx.filter, "", false);
             }
         }
     } else if parse_snippet_scope(p.query).is_some() {
@@ -401,7 +435,7 @@ pub fn derive_view(p: &ViewParams<'_>) -> ViewState {
         if !query.is_empty() && p.snippets.is_some() {
             let ctx = p.snippets.unwrap();
             let app_hits = p.matcher.search_scored(p.query);
-            let snip_hits = search_snippets(ctx.entries, ctx.usage, p.query, SnippetFilter::All, ctx.now_ms);
+            let snip_hits = search_nodes(&ctx.book.index, &ctx.book.usage, p.query, ctx.filter, ctx.now_ms);
             let fam = |t: u32| if t == 5 || t == 6 { t - 1 } else { t };
             let mut merged: Vec<(u32, usize, f64, usize, Option<usize>, Option<SnippetHit>)> = Vec::new();
             let mut order = 0usize;
@@ -410,11 +444,16 @@ pub fn derive_view(p: &ViewParams<'_>) -> ViewState {
                 order += 1;
             }
             for h in snip_hits {
-                // Snippet tiers: 0 = ID exact, 1 = ID prefix, 2.. = shared
-                // pinyin tiers shifted +1 so IDs outrank pinyin inside the
-                // snippet pool. Shift back when merging with app hits so equal
-                // match qualities line up across both pools.
-                let key_tier = if h.tier >= 2 { fam(h.tier - 1) } else { h.tier };
+                // ID exact tier 0, ID prefix tier 1; pinyin tiers start at 2 (+2 shift)
+                // and map back onto the shared app tier scale; content tiers are
+                // pushed below every name/path tier (~11+) so name hits always win.
+                let key_tier = if h.tier >= crate::snippets::search::CONTENT_TIER_BASE {
+                    h.tier - crate::snippets::search::CONTENT_TIER_BASE + 11
+                } else if h.tier >= 2 {
+                    fam(h.tier - 1)
+                } else {
+                    h.tier
+                };
                 merged.push((key_tier, h.len, h.weight, order, None, Some(h)));
                 order += 1;
             }
@@ -559,8 +598,12 @@ pub fn derive_view(p: &ViewParams<'_>) -> ViewState {
 mod tests {
     use super::*;
     use crate::slash::build_commands;
+    use crate::snippets::model::parse_root;
+    use crate::snippets::model::ParseReport;
+    use crate::snippets::storage::{Book, LoadReport, StoredDoc};
     use crate::theme::ThemePref;
     use crate::usage::UsageEntry;
+    use serde_json::json;
     use std::collections::HashMap;
 
     fn app(name: &str) -> AppInfo {
@@ -795,7 +838,6 @@ mod tests {
         assert_eq!(state.rows[9].sub.as_deref(), Some("默认不透明底"));
         assert!(!state.rows[9].sub_current);
         assert!(state.footer.acrylic_adjust);
-        // Selecting a non-Acrylic row clears the footer hint.
         let mut state = state;
         state.select(9);
         let state = derive_view(&ViewParams {
@@ -1001,22 +1043,36 @@ mod tests {
         assert_eq!(app_subtitle(&a), None);
     }
 
-    fn snippet_entry(id: &str, name: &str, kind: SnippetKind, alias: &str) -> Snippet {
-        let mut s = match kind {
-            SnippetKind::Sensitive => Snippet::new_sensitive(name, "acct", 100),
-            SnippetKind::Normal => Snippet::new_normal(name, "正文", 100),
-        };
-        s.id = id.to_string();
-        if !alias.is_empty() {
-            s.aliases = vec![alias.to_string()];
-        }
-        s
+    // ------------------------- snippet library tests -------------------------
+
+    fn book_with_sample() -> Book {
+        let v = json!({
+            "$uid": "root",
+            "常州二院": {
+                "$uid": "hosp",
+                "$id": ["HOSP001"],
+                "堡垒机": {
+                    "$uid": "bj",
+                    "账号": "zhangsan",
+                    "密码": {"$secret": "ZW5j", "$uid": "pw", "$modifiedAt": 10},
+                    "地址": "https://vault.example"
+                }
+            },
+            "公司": {
+                "$uid": "corp",
+                "名称": "张三明"
+            }
+        });
+        let root = parse_root(&v, &mut ParseReport::default()).unwrap();
+        let doc = StoredDoc { version: 2, hmac_key: None, root, usage: HashMap::new() };
+        let sealer = crate::snippets::storage::XorTestSealer { key: 1, fail: false };
+        Book::from_doc(doc, &sealer, &mut LoadReport::default())
     }
 
-    fn snippet_params<'a>(
+    fn params<'a>(
         m: &'a AppMatcher,
         commands: &'a [crate::slash::CommandDef],
-        snippets: Option<&'a SnippetContext<'a>>,
+        sc: Option<&'a SnippetContext<'a>>,
         query: &'a str,
         selected: i32,
     ) -> ViewParams<'a> {
@@ -1032,7 +1088,7 @@ mod tests {
             is_option_current: &no_current,
             has_icon: &no_icon,
             acrylic_percent: 80,
-            snippets,
+            snippets: sc,
         }
     }
 
@@ -1040,99 +1096,113 @@ mod tests {
     fn snippets_disabled_never_enters_search_pool_and_snip_scope_explains() {
         let m = matcher_with(vec![app("Chrome")]);
         let commands = build_commands();
-        let state = derive_view(&snippet_params(&m, &commands, None, "hosp001", 0));
+        let state = derive_view(&params(&m, &commands, None, "hosp001", 0));
         assert_eq!(state.row_count, 0);
         assert!(state.rows.iter().all(|r| !matches!(r.action, ViewAction::Snippet(_))));
 
-        let state = derive_view(&snippet_params(&m, &commands, None, "/snip", 0));
+        let state = derive_view(&params(&m, &commands, None, "/snip", 0));
         assert_eq!(state.row_count, 0);
         assert!(state.empty_note.as_deref().unwrap_or("").contains("片段库未启用"));
-        let state = derive_view(&snippet_params(&m, &commands, None, "/vault", 0));
+        let state = derive_view(&params(&m, &commands, None, "/vault", 0));
         assert!(state.empty_note.as_deref().unwrap_or("").contains("片段库未启用"));
 
-        // Empty query keeps the original "no list" behavior when no snippet pool exists.
-        let state = derive_view(&snippet_params(&m, &commands, None, "", 0));
+        let state = derive_view(&params(&m, &commands, None, "", 0));
         assert!(!state.show_list);
     }
 
     #[test]
-    fn empty_query_shows_recent_snippets_with_pending_first_and_selected() {
+    fn empty_query_lists_root_level_and_branches_enterable() {
         let m = matcher_with(vec![app("Chrome")]);
         let commands = build_commands();
-        let mut a = snippet_entry("a", "普通片段", SnippetKind::Normal, "n1");
-        a.modified_at = 10;
-        let mut b = snippet_entry("b", "医院账号", SnippetKind::Sensitive, "HOSP001");
-        b.pending_enc = Some("ZW5j".into());
-        b.pending_since = Some(1);
-        let usage = HashMap::new();
-        let entries = vec![a, b];
-        let ctx = SnippetContext { entries: &entries, usage: &usage, now_ms: 1000 };
-        let state = derive_view(&snippet_params(&m, &commands, Some(&ctx), "", 0));
+        let book = book_with_sample();
+        let path: Vec<String> = Vec::new();
+        let ctx = SnippetContext { book: &book, path: &path, filter: SnippetFilter::All, now_ms: 1000 };
+        let state = derive_view(&params(&m, &commands, Some(&ctx), "", 0));
         assert!(state.show_list);
         assert_eq!(state.row_count, 2);
-        assert_eq!(state.selected, 0);
-        assert_eq!(state.rows[0].name, "医院账号");
-        assert!(state.rows[0].sub_current);
-        assert_eq!(state.rows[0].sub.as_deref(), Some("敏感 · 待确认改密 · 账号 acct · ID HOSP001"));
+        // Root branches sorted: 公司 (U+516C) before 常州二院 (U+5E38).
+        assert_eq!(state.rows[0].name, "公司");
+        assert_eq!(state.rows[0].avatar, Some(AvatarSpec::Emoji("📁".into())));
+        assert_eq!(state.rows[1].name, "常州二院");
         assert!(state.footer.snippet_selected);
-        assert!(matches!(&state.rows[0].action, ViewAction::Snippet(s) if s.id == "b"));
-        assert!(matches!(&state.rows[1].action, ViewAction::Snippet(s) if s.id == "a"));
+        assert!(matches!(&state.rows[1].action, ViewAction::Snippet(s) if s.kind == NodeKind::Branch && s.path == vec!["常州二院"]));
+        let empty_book = Book::from_doc(StoredDoc::default(), &crate::snippets::storage::XorTestSealer { key: 1, fail: false }, &mut LoadReport::default());
+        let empty_ctx = SnippetContext { book: &empty_book, path: &[], filter: SnippetFilter::All, now_ms: 1 };
+        let state = derive_view(&params(&m, &commands, Some(&empty_ctx), "", 0));
+        assert!(state.empty_note.as_deref().unwrap_or("").contains("暂无片段"));
     }
 
     #[test]
-    fn merged_search_puts_id_exact_first_and_mixes_apps_and_snippets() {
-        let m = matcher_with(vec![app("HOSP001 工具"), app("Chrome")]);
-        let commands = build_commands();
-        let entries = vec![
-            snippet_entry("id", "医院账号", SnippetKind::Sensitive, "HOSP001"),
-            snippet_entry("id2", "医院备用", SnippetKind::Sensitive, "HOSP001-ALT"),
-            snippet_entry("chr", "Chrome 地址", SnippetKind::Normal, "x1"),
-        ];
-        let usage = HashMap::new();
-        let ctx = SnippetContext { entries: &entries, usage: &usage, now_ms: 1000 };
-
-        let state = derive_view(&snippet_params(&m, &commands, Some(&ctx), "hosp001", 0));
-        let first = &state.rows[0];
-        assert_eq!(first.name, "医院账号");
-        assert_eq!(first.avatar, Some(AvatarSpec::Emoji("🔒".into())));
-        assert!(matches!(&first.action, ViewAction::Snippet(s) if s.id == "id"));
-        assert!(state.rows.iter().any(|r| matches!(r.action, ViewAction::Launch(_))));
-
-        // Query that matches an app and a snippet name: both pools present.
-        let state = derive_view(&snippet_params(&m, &commands, Some(&ctx), "chr", 0));
-        let has_app = state.rows.iter().any(|r| matches!(&r.action, ViewAction::Launch(a) if a.name == "Chrome"));
-        let has_snip = state.rows.iter().any(|r| matches!(&r.action, ViewAction::Snippet(s) if s.id == "chr"));
-        assert!(has_app && has_snip, "rows={:?}", state.rows.iter().map(|r| &r.name).collect::<Vec<_>>());
-        assert_eq!(state.rows[0].name, "Chrome");
-    }
-
-    #[test]
-    fn snip_and_vault_scopes_filter_and_show_recent_or_matches() {
+    fn nav_level_filters_and_breadcrumb_hits() {
         let m = matcher_with(vec![]);
         let commands = build_commands();
-        let entries = vec![
-            snippet_entry("n", "普通片段", SnippetKind::Normal, "N1"),
-            snippet_entry("s", "医院账号", SnippetKind::Sensitive, "HOSP001"),
-        ];
-        let usage = HashMap::new();
-        let ctx = SnippetContext { entries: &entries, usage: &usage, now_ms: 1000 };
+        let book = book_with_sample();
+        let path = vec!["常州二院".into(), "堡垒机".into()];
+        let ctx = SnippetContext { book: &book, path: &path, filter: SnippetFilter::All, now_ms: 1000 };
+        let state = derive_view(&params(&m, &commands, Some(&ctx), "", 0));
+        let names: Vec<&str> = state.rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["地址", "密码", "账号"]);
+        assert_eq!(state.rows[1].avatar, Some(AvatarSpec::Emoji("🔒".into())));
+        assert!(matches!(&state.rows[1].action, ViewAction::Snippet(s) if s.kind == NodeKind::Secret));
+        // Filter inside current level by pinyin initial.
+        let state = derive_view(&params(&m, &commands, Some(&ctx), "mm", 0));
+        assert_eq!(state.row_count, 1);
+        assert_eq!(state.rows[0].name, "密码");
+        // Global search from root: full path initials hits password with breadcrumb.
+        let root_path: Vec<String> = Vec::new();
+        let root_ctx = SnippetContext { book: &book, path: &root_path, filter: SnippetFilter::All, now_ms: 1000 };
+        let state = derive_view(&params(&m, &commands, Some(&root_ctx), "czeybljmm", 0));
+        assert_eq!(state.rows[0].name, "密码");
+        assert_eq!(state.rows[0].sub.as_deref(), Some("常州二院 › 堡垒机"));
+        // ID exact ranks first.
+        let state = derive_view(&params(&m, &commands, Some(&root_ctx), "HOSP001", 0));
+        assert_eq!(state.rows[0].name, "常州二院");
+    }
 
-        let all = derive_view(&snippet_params(&m, &commands, Some(&ctx), "/snip", 0));
+    #[test]
+    fn merged_search_puts_id_exact_first_and_content_low_priority() {
+        let m = matcher_with(vec![app("HOSP001 工具"), app("Chrome")]);
+        let commands = build_commands();
+        let book = book_with_sample();
+        let path: Vec<String> = Vec::new();
+        let ctx = SnippetContext { book: &book, path: &path, filter: SnippetFilter::All, now_ms: 1000 };
+        let state = derive_view(&params(&m, &commands, Some(&ctx), "HOSP001", 0));
+        assert_eq!(state.rows[0].name, "常州二院");
+        assert!(matches!(&state.rows[0].action, ViewAction::Snippet(s) if s.path == vec!["常州二院"]));
+        assert!(state.rows.iter().any(|r| matches!(r.action, ViewAction::Launch(_))));
+
+        // Content search zsm hits normal leaf 名称 (value 张三明) low priority.
+        let state = derive_view(&params(&m, &commands, Some(&ctx), "zsm", 0));
+        assert_eq!(state.row_count, 1);
+        assert_eq!(state.rows[0].name, "名称");
+        assert!(state.rows[0].sub.as_deref().unwrap_or("").contains("命中"));
+    }
+
+    #[test]
+    fn snip_and_vault_scopes_filter_tree() {
+        let m = matcher_with(vec![]);
+        let commands = build_commands();
+        let book = book_with_sample();
+        let path: Vec<String> = Vec::new();
+        let ctx = SnippetContext { book: &book, path: &path, filter: SnippetFilter::All, now_ms: 1000 };
+        let all = derive_view(&params(&m, &commands, Some(&ctx), "/snip", 0));
         assert_eq!(all.row_count, 2);
         assert!(all.footer.in_slash && all.footer.snippet_selected);
 
-        let vault = derive_view(&snippet_params(&m, &commands, Some(&ctx), "/vault", 0));
+        let vault = derive_view(&params(&m, &commands, Some(&ctx), "/vault", 0));
         assert_eq!(vault.row_count, 1);
-        assert_eq!(vault.rows[0].name, "医院账号");
+        assert_eq!(vault.rows[0].name, "常州二院");
+        // Entering vault-only branch keeps only sensitive-bearing children.
+        let vpath = vec!["常州二院".into(), "堡垒机".into()];
+        let vctx = SnippetContext { book: &book, path: &vpath, filter: SnippetFilter::VaultOnly, now_ms: 1000 };
+        let vault_level = derive_view(&params(&m, &commands, Some(&vctx), "", 0));
+        assert_eq!(vault_level.row_count, 1);
+        assert_eq!(vault_level.rows[0].name, "密码");
 
-        // Scoped search hits pinyin initials and alias.
-        let hit = derive_view(&snippet_params(&m, &commands, Some(&ctx), "/snip yyzh", 0));
+        let hit = derive_view(&params(&m, &commands, Some(&ctx), "/snip czeybljmm", 0));
         assert_eq!(hit.row_count, 1);
-        assert_eq!(hit.rows[0].name, "医院账号");
-        let hit = derive_view(&snippet_params(&m, &commands, Some(&ctx), "/vault hosp", 0));
-        assert_eq!(hit.row_count, 1);
-
-        let miss = derive_view(&snippet_params(&m, &commands, Some(&ctx), "/vault 普通", 0));
+        assert_eq!(hit.rows[0].name, "密码");
+        let miss = derive_view(&params(&m, &commands, Some(&ctx), "/vault 普通", 0));
         assert_eq!(miss.row_count, 0);
         assert!(miss.empty_note.as_deref().unwrap_or("").contains("无匹配片段"));
     }

@@ -1,9 +1,12 @@
-//! Snippet persistence: JSON file format, atomic writes + `.bak`, fault-tolerant
-//! per-entry loading, and the in-memory `Book` with sensitive payload operations.
+//! Snippet persistence v2: single `snippets.json` containing the KV tree, the
+//! DPAPI-sealed per-library HMAC key (history fingerprints) and usage records.
+//! Atomic write + `.bak`; tolerant per-node parsing; one-shot v1 migration that
+//! preserves the old file as `snippets.v1.bak.json`.
 //!
-//! The storage layer depends on `SecretSealer` (implemented by the native layer
-//! with DPAPI) and never touches Win32 itself. Files only contain base64
-//! ciphertext for sensitive payloads; metadata is plaintext (documented).
+//! The storage layer depends on `SecretSealer` (DPAPI in the native layer) and
+//! never touches Win32 itself. Only secret leaf payloads / pending candidates /
+//! history fingerprints / the sealed key are ciphertext; tree structure, keys
+//! and normal leaf values are plaintext by design.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -14,9 +17,12 @@ use serde_json::{json, Value};
 
 use crate::snippets::crypto::{hmac_fingerprint, zeroize_bytes, PlainSecret};
 use crate::snippets::generator::{generate_unique_password, RngSource};
+use crate::snippets::migrate::{migrate_v1, MigrationReport};
 use crate::snippets::model::{
-    Snippet, HISTORY_LIMIT, SNIPPETS_FILE, SNIPPET_FILE_VERSION,
+    new_uid, parse_root, validate_key, Branch, Node, ParseReport, PasswordPolicy,
+    SecretLeaf, HISTORY_LIMIT, MAX_DEPTH, SNIPPETS_FILE, SNIPPET_FILE_VERSION, V1_BACKUP_FILE,
 };
+use crate::snippets::search::{node_usage_key, SnippetIndex};
 use crate::usage::UsageEntry;
 
 pub trait SecretSealer {
@@ -24,12 +30,18 @@ pub trait SecretSealer {
     fn unseal(&self, ciphertext: &[u8]) -> Result<Vec<u8>, String>;
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct StoredDoc {
     pub version: u32,
     pub hmac_key: Option<String>,
-    pub snippets: Vec<Snippet>,
+    pub root: Branch,
     pub usage: HashMap<String, UsageEntry>,
+}
+
+impl Default for StoredDoc {
+    fn default() -> Self {
+        Self { version: SNIPPET_FILE_VERSION, hmac_key: None, root: Branch::new(), usage: HashMap::new() }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -38,17 +50,25 @@ pub struct LoadReport {
     pub errors: Vec<String>,
     pub key_error: Option<String>,
     pub fatal: Option<String>,
+    pub unsupported: Option<String>,
+    pub migrated_v1: bool,
+    pub migration_failed: bool,
+    pub migration: Option<MigrationReport>,
 }
 
 impl LoadReport {
     pub fn has_problems(&self) -> bool {
-        self.skipped > 0 || self.key_error.is_some() || self.fatal.is_some()
+        self.skipped > 0
+            || self.key_error.is_some()
+            || self.fatal.is_some()
+            || self.unsupported.is_some()
+            || self.migration_failed
     }
 }
 
 pub trait SnippetStorage {
     /// Load the stored document. Never panics on corrupt data; issues are
-    /// reported in `LoadReport` while valid entries are still returned.
+    /// reported in `LoadReport` while valid nodes are still returned.
     fn load(&self) -> (StoredDoc, LoadReport);
     fn save(&self, doc: &StoredDoc) -> Result<(), String>;
 }
@@ -66,6 +86,67 @@ impl JsonSnippetStorage {
     }
     pub fn path(&self) -> &Path {
         &self.path
+    }
+    pub fn v1_backup_path(&self) -> PathBuf {
+        self.path
+            .parent()
+            .map(|p| p.join(V1_BACKUP_FILE))
+            .unwrap_or_else(|| PathBuf::from(V1_BACKUP_FILE))
+    }
+
+    fn write_doc(&self, doc: &StoredDoc) -> Result<(), String> {
+        let dir = self.path.parent().ok_or_else(|| "无效的 snippets.json 路径".to_string())?;
+        std::fs::create_dir_all(dir).map_err(|_| "无法创建配置目录".to_string())?;
+        let mut usage: Vec<(&String, &UsageEntry)> = doc.usage.iter().collect();
+        usage.sort_by(|a, b| a.0.cmp(b.0));
+        let mut usage_map = serde_json::Map::new();
+        for (k, v) in usage {
+            usage_map.insert(k.clone(), serde_json::to_value(v).unwrap_or(Value::Null));
+        }
+        let root = json!({
+            "version": SNIPPET_FILE_VERSION.max(doc.version),
+            "hmacKey": doc.hmac_key,
+            "root": doc.root.to_json(),
+            "usage": usage_map,
+        });
+        let text = serde_json::to_string_pretty(&root).map_err(|_| "无法序列化 snippets.json".to_string())?;
+        let tmp = self.path.with_extension("json.tmp");
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp).map_err(|_| "无法写入临时片段文件".to_string())?;
+            f.write_all(text.as_bytes()).map_err(|_| "无法写入临时片段文件".to_string())?;
+            let _ = f.sync_all();
+        }
+        if self.path.exists() {
+            let bak = self.path.with_extension("json.bak");
+            let _ = std::fs::copy(&self.path, bak);
+        }
+        std::fs::rename(&tmp, &self.path).map_err(|_| "无法替换 snippets.json".to_string())?;
+        Ok(())
+    }
+
+    /// After a v1 document was converted in memory: preserve the exact old file
+    /// as `snippets.v1.bak.json` FIRST (write + verify), then atomically write v2.
+    /// Any failure leaves the original `snippets.json` untouched.
+    pub fn save_after_v1_migration(&self, doc: &StoredDoc) -> Result<(), String> {
+        let old = std::fs::read(&self.path).map_err(|_| "无法读取 v1 原文件，迁移中止".to_string())?;
+        let bak = self.v1_backup_path();
+        let tmp = bak.with_extension("json.tmp");
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp).map_err(|_| "无法写入 v1 备份文件，迁移中止".to_string())?;
+            f.write_all(&old).map_err(|_| "无法写入 v1 备份文件，迁移中止".to_string())?;
+            let _ = f.sync_all();
+        }
+        if std::fs::rename(&tmp, &bak).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("无法保留旧文件 snippets.v1.bak.json，迁移中止".to_string());
+        }
+        let verify = std::fs::read(&bak).map_err(|_| "v1 备份校验失败，迁移中止".to_string())?;
+        if verify != old {
+            return Err("v1 备份校验不一致，迁移中止".to_string());
+        }
+        self.write_doc(doc)
     }
 }
 
@@ -89,80 +170,83 @@ impl SnippetStorage for JsonSnippetStorage {
                 return (StoredDoc::default(), report);
             }
         };
-        let mut doc = StoredDoc {
-            version: root
-                .get("version")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as u32)
-                .unwrap_or(SNIPPET_FILE_VERSION),
+        let version = root.get("version").and_then(|v| v.as_u64()).map(|v| v as u32);
+        let looks_v1 = version == Some(1)
+            || (root.get("snippets").is_some() && root.get("root").is_none() && version != Some(2));
+        if looks_v1 {
+            return match migrate_v1(&root) {
+                Ok(m) => {
+                    let mut doc = StoredDoc {
+                        version: SNIPPET_FILE_VERSION,
+                        hmac_key: m.hmac_key,
+                        root: m.root,
+                        usage: m.usage,
+                    };
+                    // Ensure migrated root has metadata uid; Branch::new did.
+                    let _ = &mut doc;
+                    report.migrated_v1 = true;
+                    report.skipped = m.report.skipped;
+                    report.errors = m.report.errors.clone();
+                    report.migration = Some(m.report);
+                    (doc, report)
+                }
+                Err(e) => {
+                    report.migration_failed = true;
+                    report.fatal = Some(format!("v1 迁移失败：{e}"));
+                    (StoredDoc::default(), report)
+                }
+            };
+        }
+        if let Some(v) = version {
+            if v > SNIPPET_FILE_VERSION {
+                report.unsupported = Some(format!("snippets.json 版本 {v} 高于支持的版本 {SNIPPET_FILE_VERSION}，已禁用片段库"));
+                return (StoredDoc::default(), report);
+            }
+        }
+        let Some(root_value) = root.get("root") else {
+            report.fatal = Some("snippets.json 缺少 root，已按空库处理".to_string());
+            return (StoredDoc::default(), report);
+        };
+        let mut parse = ParseReport::default();
+        let tree = match parse_root(root_value, &mut parse) {
+            Ok(b) => b,
+            Err(e) => {
+                report.fatal = Some(format!("snippets.json 根节点损坏：{e}"));
+                return (StoredDoc::default(), report);
+            }
+        };
+        report.skipped = parse.skipped;
+        report.errors = parse.errors;
+        let mut usage = HashMap::new();
+        if let Some(u) = root.get("usage").and_then(|v| v.as_object()) {
+            for (k, uv) in u {
+                if let Ok(entry) = serde_json::from_value::<UsageEntry>(uv.clone()) {
+                    usage.insert(k.clone(), entry);
+                }
+            }
+        }
+        let doc = StoredDoc {
+            version: SNIPPET_FILE_VERSION,
             hmac_key: root
                 .get("hmacKey")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
-            snippets: Vec::new(),
-            usage: HashMap::new(),
+            root: tree,
+            usage,
         };
-        if let Some(arr) = root.get("snippets").and_then(|v| v.as_array()) {
-            for (i, item) in arr.iter().enumerate() {
-                match serde_json::from_value::<Snippet>(item.clone()) {
-                    Ok(s) if !s.id.trim().is_empty() => doc.snippets.push(s),
-                    Ok(_) => {
-                        report.skipped += 1;
-                        report.errors.push(format!("第 {} 条缺少 id，已跳过", i + 1));
-                    }
-                    Err(_) => {
-                        report.skipped += 1;
-                        report.errors.push(format!("第 {} 条字段损坏，已跳过", i + 1));
-                    }
-                }
-            }
-        }
-        if let Some(usage) = root.get("usage").and_then(|v| v.as_object()) {
-            for (id, uv) in usage {
-                if let Ok(u) = serde_json::from_value::<UsageEntry>(uv.clone()) {
-                    doc.usage.insert(id.clone(), u);
-                }
-            }
-        }
         (doc, report)
     }
 
     fn save(&self, doc: &StoredDoc) -> Result<(), String> {
-        let dir = self.path.parent().ok_or_else(|| "无效的 snippets.json 路径".to_string())?;
-        std::fs::create_dir_all(dir).map_err(|_| "无法创建配置目录".to_string())?;
-        let mut usage: Vec<(&String, &UsageEntry)> = doc.usage.iter().collect();
-        usage.sort_by(|a, b| a.0.cmp(b.0));
-        let usage_map: serde_json::Map<String, Value> = usage
-            .into_iter()
-            .map(|(k, v)| (k.clone(), serde_json::to_value(v).unwrap_or(Value::Null)))
-            .collect();
-        let root = json!({
-            "version": doc.version.max(SNIPPET_FILE_VERSION),
-            "hmacKey": doc.hmac_key,
-            "snippets": doc.snippets,
-            "usage": usage_map,
-        });
-        let text = serde_json::to_string_pretty(&root).map_err(|_| "无法序列化 snippets.json".to_string())?;
-        let tmp = self.path.with_extension("json.tmp");
-        {
-            use std::io::Write;
-            let mut f = std::fs::File::create(&tmp).map_err(|_| "无法写入临时片段文件".to_string())?;
-            f.write_all(text.as_bytes()).map_err(|_| "无法写入临时片段文件".to_string())?;
-            let _ = f.sync_all();
-        }
-        if self.path.exists() {
-            let bak = self.path.with_extension("json.bak");
-            let _ = std::fs::copy(&self.path, bak);
-        }
-        std::fs::rename(&tmp, &self.path).map_err(|_| "无法替换 snippets.json".to_string())?;
-        Ok(())
+        self.write_doc(doc)
     }
 }
 
 pub struct Book {
-    pub entries: Vec<Snippet>,
+    pub root: Branch,
     pub usage: HashMap<String, UsageEntry>,
+    pub index: SnippetIndex,
     hmac_key: Option<[u8; 32]>,
     hmac_key_sealed: Option<String>,
 }
@@ -170,7 +254,7 @@ pub struct Book {
 impl std::fmt::Debug for Book {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Book")
-            .field("entries", &self.entries)
+            .field("root", &self.root)
             .field("usage", &self.usage)
             .field("has_key", &self.hmac_key.is_some())
             .finish()
@@ -183,6 +267,87 @@ impl Drop for Book {
             zeroize_bytes(k);
         }
     }
+}
+
+fn node_at_ref<'a>(branch: &'a Branch, path: &[String]) -> Option<&'a Node> {
+    let (key, rest) = path.split_last()?;
+    let mut cur = branch;
+    for seg in rest {
+        match cur.children.get(seg)? {
+            Node::Branch(b) => cur = b,
+            _ => return None,
+        }
+    }
+    cur.children.get(key)
+}
+
+fn node_at_mut<'a>(branch: &'a mut Branch, path: &[String]) -> Option<&'a mut Node> {
+    let (key, rest) = path.split_last()?;
+    let mut cur = branch;
+    for seg in rest {
+        match cur.children.get_mut(seg)? {
+            Node::Branch(b) => cur = b,
+            _ => return None,
+        }
+    }
+    cur.children.get_mut(key)
+}
+
+fn branch_at_ref<'a>(root: &'a Branch, path: &[String]) -> Option<&'a Branch> {
+    let mut cur = root;
+    for seg in path {
+        match cur.children.get(seg)? {
+            Node::Branch(b) => cur = b,
+            _ => return None,
+        }
+    }
+    Some(cur)
+}
+
+fn ensure_branch_in<'a>(cur: &'a mut Branch, path: &[String]) -> Result<&'a mut Branch, String> {
+    let mut cur = cur;
+    for seg in path {
+        validate_key(seg)?;
+        if !cur.children.contains_key(seg) {
+            cur.children.insert(seg.clone(), Node::Branch(Branch::new()));
+        }
+        match cur.children.get_mut(seg) {
+            Some(Node::Branch(b)) => cur = b,
+            _ => return Err(format!("路径 {seg} 不是分支")),
+        }
+    }
+    Ok(cur)
+}
+
+fn collect_usage_keys(node: &Node, path: &[String], out: &mut Vec<String>) {
+    out.push(node_usage_key(node, path));
+    if let Node::Branch(b) = node {
+        for (k, child) in &b.children {
+            let mut p = path.to_vec();
+            p.push(k.clone());
+            collect_usage_keys(child, &p, out);
+        }
+    }
+}
+
+fn count_pending(node: &Node) -> usize {
+    match node {
+        Node::Secret(s) => s.pending_enc.is_some() as usize,
+        Node::Branch(b) => b.children.values().map(count_pending).sum(),
+        Node::Leaf(_) => 0,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeleteInfo {
+    pub removed_sensitive: usize,
+    pub removed_nodes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeafKind {
+    Normal,
+    Secret,
 }
 
 impl Book {
@@ -210,9 +375,11 @@ impl Book {
                 }
             }
         }
+        let index = SnippetIndex::build(&doc.root);
         Self {
-            entries: doc.snippets,
+            root: doc.root,
             usage: doc.usage,
+            index,
             hmac_key: key,
             hmac_key_sealed: doc.hmac_key,
         }
@@ -228,7 +395,7 @@ impl Book {
         StoredDoc {
             version: SNIPPET_FILE_VERSION,
             hmac_key: self.hmac_key_sealed.clone(),
-            snippets: self.entries.clone(),
+            root: self.root.clone(),
             usage: self.usage.clone(),
         }
     }
@@ -237,21 +404,8 @@ impl Book {
         storage.save(&self.to_doc())
     }
 
-    pub fn find(&self, id: &str) -> Option<&Snippet> {
-        self.entries.iter().find(|s| s.id == id)
-    }
-
-    pub fn find_mut(&mut self, id: &str) -> Option<&mut Snippet> {
-        self.entries.iter_mut().find(|s| s.id == id)
-    }
-
-    pub fn find_by_name(&self, name: &str) -> Option<&Snippet> {
-        let n = name.trim();
-        self.entries.iter().find(|s| s.name.trim() == n)
-    }
-
-    pub fn pending_count(&self) -> usize {
-        self.entries.iter().filter(|s| s.has_pending()).count()
+    pub fn rebuild_index(&mut self) {
+        self.index = SnippetIndex::build(&self.root);
     }
 
     pub fn has_history_key(&self) -> bool {
@@ -259,9 +413,7 @@ impl Book {
     }
 
     /// Create + store the per-library random history key (sealed through
-    /// `sealer`). If a sealed key from an older file failed to open, do NOT
-    /// silently overwrite it: return an error so sensitive history ops fail
-    /// gracefully instead of destroying data.
+    /// `sealer`). Never silently overwrites an undecryptable existing key.
     pub fn ensure_history_key(
         &mut self,
         sealer: &dyn SecretSealer,
@@ -291,10 +443,256 @@ impl Book {
         Ok(PlainSecret::new(plain))
     }
 
-    fn record_fingerprint(&mut self, id: &str, pw: &PlainSecret) {
-        let Some(key) = self.hmac_key.as_ref() else { return };
-        let fp = hmac_fingerprint(key, pw.as_bytes());
-        if let Some(s) = self.find_mut(id) {
+    pub fn branch_at(&self, path: &[String]) -> Option<&Branch> {
+        branch_at_ref(&self.root, path)
+    }
+
+    pub fn node_at(&self, path: &[String]) -> Option<&Node> {
+        node_at_ref(&self.root, path)
+    }
+
+    pub fn normal_value(&self, path: &[String]) -> Option<&str> {
+        match node_at_ref(&self.root, path)? {
+            Node::Leaf(v) => Some(v.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn secret_at(&self, path: &[String]) -> Option<&SecretLeaf> {
+        match node_at_ref(&self.root, path)? {
+            Node::Secret(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.root.children.values().map(count_pending).sum()
+    }
+
+    /// Create a new normal leaf at `path` (parent must be a branch; all
+    /// ancestors must already exist as branches).
+    pub fn create_normal_leaf(&mut self, path: &[String], value: &str) -> Result<(), String> {
+        self.validate_new_leaf(path)?;
+        let (parent, key) = path.split_at(path.len() - 1);
+        let key = &key[0];
+        let p = self.parent_branch_mut(parent)?;
+        p.children.insert(key.clone(), Node::Leaf(value.to_string()));
+        self.rebuild_index();
+        Ok(())
+    }
+
+    /// Create a new secret leaf at `path`, encrypting before any mutation.
+    pub fn create_secret_leaf(
+        &mut self,
+        path: &[String],
+        plain: &PlainSecret,
+        sealer: &dyn SecretSealer,
+        now: i64,
+        random: &mut dyn FnMut() -> [u8; 32],
+    ) -> Result<(), String> {
+        self.validate_new_leaf(path)?;
+        let enc = self.encrypt_secret(sealer, plain)?;
+        self.ensure_history_key(sealer, random)?;
+        let (parent, key) = path.split_at(path.len() - 1);
+        let leaf = SecretLeaf::new(enc, now);
+        let p = self.parent_branch_mut(parent)?;
+        p.children.insert(key[0].clone(), Node::Secret(leaf));
+        self.rebuild_index();
+        Ok(())
+    }
+
+    fn validate_new_leaf(&self, path: &[String]) -> Result<(), String> {
+        if path.is_empty() {
+            return Err("路径不能为空".to_string());
+        }
+        if path.len() > MAX_DEPTH {
+            return Err(format!("超过最大深度 {MAX_DEPTH} 层"));
+        }
+        for seg in path {
+            validate_key(seg)?;
+        }
+        let (parent, key) = path.split_at(path.len() - 1);
+        let p = self
+            .branch_at(parent)
+            .ok_or_else(|| "父分支不存在".to_string())?;
+        if p.children.contains_key(&key[0]) {
+            return Err("同一层已存在同名键".to_string());
+        }
+        Ok(())
+    }
+
+    fn parent_branch_mut(&mut self, parent: &[String]) -> Result<&mut Branch, String> {
+        let mut cur = &mut self.root;
+        for seg in parent {
+            cur = match cur.children.get_mut(seg) {
+                Some(Node::Branch(b)) => b,
+                _ => return Err("父分支不存在".to_string()),
+            };
+        }
+        Ok(cur)
+    }
+
+    /// Create missing intermediate branches for `path` (used by import/tests).
+    pub fn ensure_branch_path(&mut self, path: &[String]) -> Result<&mut Branch, String> {
+        if path.len() > MAX_DEPTH {
+            return Err(format!("超过最大深度 {MAX_DEPTH} 层"));
+        }
+        ensure_branch_in(&mut self.root, path)
+    }
+
+    /// Update a normal leaf's value. Secret leaves are rejected here.
+    pub fn set_normal_value(&mut self, path: &[String], value: &str) -> Result<(), String> {
+        let node = node_at_mut(&mut self.root, path).ok_or_else(|| "键不存在".to_string())?;
+        match node {
+            Node::Leaf(v) => {
+                *v = value.to_string();
+            }
+            _ => return Err("目标不是普通叶".to_string()),
+        }
+        self.rebuild_index();
+        Ok(())
+    }
+
+    /// Replace a secret leaf's secret with new plaintext. Records the replaced
+    /// password's fingerprint in history, clears any pending candidate, updates
+    /// `$modifiedAt` (when `touch_modified`).
+    pub fn replace_secret(
+        &mut self,
+        path: &[String],
+        plain: &PlainSecret,
+        sealer: &dyn SecretSealer,
+        now: i64,
+        random: &mut dyn FnMut() -> [u8; 32],
+    ) -> Result<(), String> {
+        if !matches!(node_at_ref(&self.root, path), Some(Node::Secret(_))) {
+            return Err("只有敏感叶可以设置敏感值".to_string());
+        }
+        // Encrypt first so a sealer failure never leaves partial state.
+        let enc = self.encrypt_secret(sealer, plain)?;
+        self.ensure_history_key(sealer, random)?;
+        let old = self.decrypt_secret_at(path, sealer).ok();
+        let node = node_at_mut(&mut self.root, path).unwrap();
+        if let Node::Secret(s) = node {
+            s.secret_enc = enc;
+            s.pending_enc = None;
+            s.pending_since = None;
+            s.modified_at = now;
+        }
+        if let Some(old) = old {
+            self.record_fingerprint(path, &old);
+        }
+        self.rebuild_index();
+        Ok(())
+    }
+
+    /// Replace a secret leaf value from pre-computed ciphertext (import path);
+    /// optionally update its `$id`. Records old fingerprint when decryptable.
+    pub fn replace_secret_enc(
+        &mut self,
+        path: &[String],
+        enc: String,
+        ids: Option<Vec<String>>,
+        sealer: &dyn SecretSealer,
+        now: i64,
+        random: &mut dyn FnMut() -> [u8; 32],
+        touch_modified: bool,
+    ) -> Result<(), String> {
+        if !matches!(node_at_ref(&self.root, path), Some(Node::Secret(_))) {
+            return Err("只有敏感叶可以设置敏感值".to_string());
+        }
+        self.ensure_history_key(sealer, random)?;
+        let old = self.decrypt_secret_at(path, sealer).ok();
+        let node = node_at_mut(&mut self.root, path).unwrap();
+        if let Node::Secret(s) = node {
+            s.secret_enc = enc;
+            s.pending_enc = None;
+            s.pending_since = None;
+            if let Some(ids) = ids {
+                s.ids = ids;
+            }
+            if touch_modified {
+                s.modified_at = now;
+            }
+        }
+        if let Some(old) = old {
+            self.record_fingerprint(path, &old);
+        }
+        self.rebuild_index();
+        Ok(())
+    }
+
+    /// Insert an arbitrary prebuilt node at `path` (import / migration helpers).
+    pub fn insert_node(&mut self, path: &[String], node: Node) -> Result<(), String> {
+        self.validate_new_leaf(path)?;
+        let (parent, key) = path.split_at(path.len() - 1);
+        let p = self.parent_branch_mut(parent)?;
+        p.children.insert(key[0].clone(), node);
+        self.rebuild_index();
+        Ok(())
+    }
+
+    /// Rename a child key in place (uid and usage stay attached).
+    pub fn rename_child(&mut self, parent: &[String], old: &str, new: &str) -> Result<(), String> {
+        validate_key(new)?;
+        if old == new {
+            return Ok(());
+        }
+        let p = self.parent_branch_mut(parent)?;
+        if !p.children.contains_key(old) {
+            return Err("键不存在".to_string());
+        }
+        if p.children.contains_key(new) {
+            return Err("同一层已存在同名键".to_string());
+        }
+        let node = p.children.remove(old).unwrap();
+        p.children.insert(new.to_string(), node);
+        // Plain leaves use path-based usage keys; move their usage record.
+        if matches!(node_at_ref(&self.root, &{
+            let mut p = parent.to_vec();
+            p.push(new.to_string());
+            p
+        }), Some(Node::Leaf(_))) {
+            let mut old_path = parent.to_vec();
+            old_path.push(old.to_string());
+            let mut new_path = parent.to_vec();
+            new_path.push(new.to_string());
+            let old_key = node_usage_key(&Node::Leaf(String::new()), &old_path);
+            let new_key = node_usage_key(&Node::Leaf(String::new()), &new_path);
+            if old_key != new_key {
+                if let Some(u) = self.usage.remove(&old_key) {
+                    self.usage.insert(new_key, u);
+                }
+            }
+        }
+        self.rebuild_index();
+        Ok(())
+    }
+
+    /// Delete a node and its subtree; removes orphan usage entries.
+    pub fn delete_node(&mut self, path: &[String]) -> Result<DeleteInfo, String> {
+        if path.is_empty() {
+            return Err("不能删除根".to_string());
+        }
+        let (parent, key) = path.split_at(path.len() - 1);
+        let p = self.parent_branch_mut(parent)?;
+        let removed = p.children.remove(&key[0]).ok_or_else(|| "键不存在".to_string())?;
+        let mut keys = Vec::new();
+        collect_usage_keys(&removed, path, &mut keys);
+        for k in keys {
+            self.usage.remove(&k);
+        }
+        let info = DeleteInfo {
+            removed_sensitive: if removed.has_secret_in_subtree() { 1 } else { 0 },
+            removed_nodes: 1 + removed.descendant_count(),
+        };
+        self.rebuild_index();
+        Ok(info)
+    }
+
+    fn record_fingerprint(&mut self, path: &[String], pw: &PlainSecret) {
+        let Some(key) = self.hmac_key else { return };
+        let fp = hmac_fingerprint(&key, pw.as_bytes());
+        if let Some(Node::Secret(s)) = node_at_mut(&mut self.root, path) {
             if s.history.iter().any(|h| h == &fp) {
                 s.history.retain(|h| h != &fp);
             }
@@ -306,113 +704,92 @@ impl Book {
         }
     }
 
-    pub fn decrypt_password(&self, id: &str, sealer: &dyn SecretSealer) -> Result<PlainSecret, String> {
-        let s = self.find(id).ok_or_else(|| "条目不存在".to_string())?;
-        let enc = s.password_enc.as_deref().ok_or_else(|| "未设置密码".to_string())?;
-        self.decrypt_secret(sealer, enc)
+    fn decrypt_secret_at(&self, path: &[String], sealer: &dyn SecretSealer) -> Result<PlainSecret, String> {
+        let s = self.secret_at(path).ok_or_else(|| "敏感叶不存在".to_string())?;
+        self.decrypt_secret(sealer, &s.secret_enc)
     }
 
-    pub fn decrypt_pending(&self, id: &str, sealer: &dyn SecretSealer) -> Result<PlainSecret, String> {
-        let s = self.find(id).ok_or_else(|| "条目不存在".to_string())?;
+    pub fn decrypt_value(&self, path: &[String], sealer: &dyn SecretSealer) -> Result<PlainSecret, String> {
+        self.decrypt_secret_at(path, sealer)
+    }
+
+    pub fn decrypt_pending(&self, path: &[String], sealer: &dyn SecretSealer) -> Result<PlainSecret, String> {
+        let s = self.secret_at(path).ok_or_else(|| "敏感叶不存在".to_string())?;
         let enc = s.pending_enc.as_deref().ok_or_else(|| "没有待确认密码".to_string())?;
         self.decrypt_secret(sealer, enc)
     }
 
-    /// Directly set/replace an entry's password (manual input or import).
-    /// Records the replaced password's fingerprint in recent history.
-    pub fn set_password(
-        &mut self,
-        id: &str,
-        plain: &PlainSecret,
-        sealer: &dyn SecretSealer,
-        now: i64,
-        random: &mut dyn FnMut() -> [u8; 32],
-    ) -> Result<(), String> {
-        if !self.find(id).is_some_and(|s| s.is_sensitive()) {
-            return Err("只有敏感条目可以设置密码".to_string());
-        }
-        self.ensure_history_key(sealer, random)?;
-        let old = self.decrypt_password(id, sealer).ok();
-        let enc = self.encrypt_secret(sealer, plain)?;
-        if let Some(old) = old {
-            self.record_fingerprint(id, &old);
-        }
-        let s = self.find_mut(id).unwrap();
-        s.password_enc = Some(enc);
-        s.pending_enc = None;
-        s.pending_since = None;
-        s.body.clear();
-        s.modified_at = now;
-        Ok(())
-    }
-
     /// Two-phase change, phase 1: persist the generated candidate encrypted as
-    /// pending. The existing password and modified time are untouched.
+    /// pending. Existing secret, history and modified time are untouched.
     pub fn begin_pending(
         &mut self,
-        id: &str,
+        path: &[String],
         plain: &PlainSecret,
         sealer: &dyn SecretSealer,
         now: i64,
         random: &mut dyn FnMut() -> [u8; 32],
     ) -> Result<(), String> {
-        if !self.find(id).is_some_and(|s| s.is_sensitive()) {
-            return Err("只有敏感条目可以设置待确认密码".to_string());
+        if !matches!(node_at_ref(&self.root, path), Some(Node::Secret(_))) {
+            return Err("只有敏感叶可以设置待确认密码".to_string());
         }
-        // Ensure a key exists so confirm can fingerprint later.
         self.ensure_history_key(sealer, random)?;
         let enc = self.encrypt_secret(sealer, plain)?;
-        let s = self.find_mut(id).unwrap();
-        s.pending_enc = Some(enc);
-        s.pending_since = Some(now);
+        if let Some(Node::Secret(s)) = node_at_mut(&mut self.root, path) {
+            s.pending_enc = Some(enc);
+            s.pending_since = Some(now);
+        }
+        self.rebuild_index();
         Ok(())
     }
 
     /// Two-phase change, phase 2 (confirm): move pending to current, record the
-    /// old password's HMAC fingerprint, update modified_at.
+    /// old secret's HMAC fingerprint, update `$modifiedAt`.
     pub fn confirm_pending(
         &mut self,
-        id: &str,
+        path: &[String],
         sealer: &dyn SecretSealer,
         now: i64,
         random: &mut dyn FnMut() -> [u8; 32],
     ) -> Result<(), String> {
-        if !self.find(id).is_some_and(|s| s.has_pending()) {
+        if !self.secret_at(path).is_some_and(|s| s.pending_enc.is_some()) {
             return Err("没有待确认密码".to_string());
         }
-        // Decrypt pending first to verify DPAPI still works before mutating.
-        let _pending = self.decrypt_pending(id, sealer)?;
+        let _pending = self.decrypt_pending(path, sealer)?;
         self.ensure_history_key(sealer, random)?;
-        let old = self.decrypt_password(id, sealer).ok();
+        let old = self.decrypt_secret_at(path, sealer).ok();
+        if let Some(Node::Secret(s)) = node_at_mut(&mut self.root, path) {
+            let enc = s.pending_enc.take();
+            s.pending_since = None;
+            if let Some(enc) = enc {
+                s.secret_enc = enc;
+            }
+            s.modified_at = now;
+        }
         if let Some(old) = old {
-            self.record_fingerprint(id, &old);
+            self.record_fingerprint(path, &old);
         }
-        let s = self.find_mut(id).unwrap();
-        let enc = s.pending_enc.take();
-        s.pending_since = None;
-        if enc.is_some() {
-            s.password_enc = enc;
-        }
-        s.modified_at = now;
+        self.rebuild_index();
         Ok(())
     }
 
-    /// Abandon a pending password. Old password and modified time stay intact.
-    pub fn cancel_pending(&mut self, id: &str) -> bool {
-        let Some(s) = self.find_mut(id) else { return false };
+    /// Abandon a pending candidate. Existing secret and modified time stay intact.
+    pub fn cancel_pending(&mut self, path: &[String]) -> bool {
+        let Some(Node::Secret(s)) = node_at_mut(&mut self.root, path) else { return false };
         let had = s.pending_enc.is_some();
         s.pending_enc = None;
         s.pending_since = None;
+        if had {
+            self.rebuild_index();
+        }
         had
     }
 
-    /// Current password + recent history fingerprints to avoid when generating.
-    pub fn avoid_fingerprints(&self, id: &str, sealer: &dyn SecretSealer) -> Vec<String> {
+    pub fn avoid_fingerprints(&self, path: &[String], sealer: &dyn SecretSealer) -> Vec<String> {
         let Some(key) = self.hmac_key.as_ref() else { return Vec::new() };
         let mut out = Vec::new();
-        if let Some(s) = self.find(id) {
+        if let Some(s) = self.secret_at(path) {
             out.extend(s.history.iter().cloned());
-            if let Ok(cur) = self.decrypt_password(id, sealer) {
+            if let Ok(cur) = self.decrypt_secret_at(path, sealer) {
                 out.push(hmac_fingerprint(key, cur.as_bytes()));
             }
         }
@@ -421,33 +798,84 @@ impl Book {
 
     pub fn generate_for<R: RngSource + ?Sized>(
         &self,
-        id: &str,
-        policy: &crate::snippets::model::PasswordPolicy,
+        path: &[String],
+        policy: &PasswordPolicy,
         sealer: &dyn SecretSealer,
         rng: &mut R,
     ) -> Result<(PlainSecret, String), String> {
-        let key = self
-            .hmac_key
-            .as_ref()
-            .ok_or_else(|| "历史密钥不可用".to_string())?;
-        let avoid = self.avoid_fingerprints(id, sealer);
+        let key = self.hmac_key.as_ref().ok_or_else(|| "历史密钥不可用".to_string())?;
+        let avoid = self.avoid_fingerprints(path, sealer);
         generate_unique_password(&policy.normalized(), rng, key, &avoid)
     }
 
-    pub fn record_use(&mut self, id: &str, now: i64) {
-        if self.find(id).is_none() {
-            return;
-        }
-        let e = self.usage.entry(id.to_string()).or_insert(UsageEntry { count: 0, last_used: now });
+    /// Record a use against the node's stable usage key (`$uid` for branches /
+    /// secret leaves, path key for plain string leaves).
+    /// Persist the password-generation policy attached to a secret leaf.
+    pub fn set_secret_policy(&mut self, path: &[String], policy: &PasswordPolicy) -> Result<(), String> {
+        let Some(Node::Secret(s)) = node_at_mut(&mut self.root, path) else {
+            return Err("敏感叶不存在".to_string());
+        };
+        s.policy = policy.normalized();
+        Ok(())
+    }
+
+    pub fn record_use(&mut self, path: &[String], now: i64) {
+        let Some(node) = node_at_ref(&self.root, path) else { return };
+        let key = node_usage_key(node, path);
+        let e = self.usage.entry(key).or_insert(UsageEntry { count: 0, last_used: now });
         e.count = e.count.saturating_add(1);
         e.last_used = now;
     }
 
-    pub fn delete(&mut self, id: &str) -> bool {
-        let before = self.entries.len();
-        self.entries.retain(|s| s.id != id);
-        self.usage.remove(id);
-        self.entries.len() != before
+    pub fn set_branch_ids(&mut self, path: &[String], ids: &[String]) -> Result<(), String> {
+        let mut cur = &mut self.root;
+        for seg in path {
+            cur = match cur.children.get_mut(seg) {
+                Some(Node::Branch(b)) => b,
+                _ => return Err("分支不存在".to_string()),
+            };
+        }
+        let mut out = Vec::new();
+        for id in ids {
+            let t = id.trim();
+            if !t.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(t)) {
+                out.push(t.to_string());
+            }
+        }
+        cur.ids = out;
+        self.rebuild_index();
+        Ok(())
+    }
+
+    /// Merge/append branch ids (migration helper).
+    pub fn merge_branch_ids(&mut self, path: &[String], ids: &[String]) -> Result<(), String> {
+        let mut cur = &mut self.root;
+        for seg in path {
+            cur = match cur.children.get_mut(seg) {
+                Some(Node::Branch(b)) => b,
+                _ => return Err("分支不存在".to_string()),
+            };
+        }
+        for id in ids {
+            let t = id.trim();
+            if !t.is_empty() && !cur.ids.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                cur.ids.push(t.to_string());
+            }
+        }
+        self.rebuild_index();
+        Ok(())
+    }
+
+    pub fn make_secret_leaf(enc: String, now: i64, ids: Vec<String>) -> SecretLeaf {
+        let mut s = SecretLeaf::new(enc, now);
+        s.ids = ids;
+        s
+    }
+
+    pub fn fresh_branch() -> Branch {
+        let mut b = Branch::new();
+        b.uid = new_uid();
+        b
     }
 }
 
@@ -483,11 +911,12 @@ impl SecretSealer for XorTestSealer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snippets::model::PasswordPolicy;
+    use crate::snippets::crypto::to_hex;
     use crate::snippets::generator::RngSource;
+    use serde_json::json;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("xon-snip-{tag}-{}", std::process::id()));
+        let p = std::env::temp_dir().join(format!("xon-snip-v2-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
@@ -495,6 +924,10 @@ mod tests {
 
     fn fixed_key() -> [u8; 32] {
         [0x42u8; 32]
+    }
+
+    fn p(segs: &[&str]) -> Vec<String> {
+        segs.iter().map(|s| s.to_string()).collect()
     }
 
     struct SeqRng(u64);
@@ -509,28 +942,34 @@ mod tests {
     }
 
     #[test]
-    fn sensitive_password_never_written_in_plaintext_and_bak_kept() {
+    fn secret_never_written_in_plaintext_and_bak_kept() {
         let dir = temp_dir("plaintext");
         let storage = JsonSnippetStorage::new(&dir);
         let sealer = XorTestSealer { key: 0x5a, fail: false };
         let mut book = Book::from_doc(StoredDoc::default(), &sealer, &mut LoadReport::default());
-        let mut s = Snippet::new_sensitive("医院账号", "zhangsan", 100);
-        s.aliases = vec!["SR001".into()];
-        let id = s.id.clone();
-        book.entries.push(s);
-        let secret = PlainSecret::from_str("P@ssw0rd-SECRET-123");
-        book.set_password(&id, &secret, &sealer, 1000, &mut fixed_key).unwrap();
+        book.ensure_branch_path(&p(&["常州二院", "堡垒机"])).unwrap();
+        book.set_branch_ids(&p(&["常州二院"]), &["HOSP001".into()]).unwrap();
+        book.create_normal_leaf(&p(&["常州二院", "堡垒机", "账号"]), "zhangsan").unwrap();
+        book.create_secret_leaf(
+            &p(&["常州二院", "堡垒机", "密码"]),
+            &PlainSecret::from_str("P@ssw0rd-SECRET-123"),
+            &sealer,
+            1000,
+            &mut fixed_key,
+        )
+        .unwrap();
         book.save(&storage).unwrap();
 
         let text = std::fs::read_to_string(storage.path()).unwrap();
         assert!(!text.contains("P@ssw0rd-SECRET-123"), "plaintext leaked: {text}");
         assert!(!text.contains("SECRET"));
-        assert!(text.contains("passwordEnc"));
-        assert!(text.contains("\"name\": \"医院账号\"")); // metadata plaintext is documented
-        assert!(!text.contains(&crate::snippets::crypto::to_hex(&[0x42u8; 32])));
+        assert!(text.contains("\"$secret\""));
+        assert!(text.contains("常州二院")); // structure/keys plaintext documented
+        assert!(text.contains("zhangsan")); // normal leaf plaintext documented
+        assert!(text.contains("\"$uid\""));
+        assert!(!text.contains(&to_hex(&[0x42u8; 32])));
 
-        // Second save keeps previous version in .bak
-        book.record_use(&id, 2000);
+        book.record_use(&p(&["常州二院", "堡垒机", "密码"]), 2000);
         book.save(&storage).unwrap();
         let bak = dir.join("snippets.json.bak");
         assert!(bak.exists());
@@ -538,64 +977,58 @@ mod tests {
         assert!(!bak_text.contains("P@ssw0rd-SECRET-123"));
 
         let (loaded, report) = Book::load(&storage, &sealer);
-        assert!(!report.has_problems());
-        let dec = loaded.decrypt_password(&id, &sealer).unwrap();
+        assert!(!report.has_problems(), "{report:?}");
+        let dec = loaded.decrypt_value(&p(&["常州二院", "堡垒机", "密码"]), &sealer).unwrap();
         assert_eq!(dec.as_str().unwrap(), "P@ssw0rd-SECRET-123");
         assert!(!format!("{loaded:?}").contains("P@ssw0rd"));
+        assert!(!format!("{:?}", loaded.node_at(&p(&["常州二院", "堡垒机", "密码"]))).contains("ZW5j"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn pending_password_lifecycle_and_recovery() {
+    fn pending_lifecycle_and_recovery() {
         let dir = temp_dir("pending");
         let storage = JsonSnippetStorage::new(&dir);
         let sealer = XorTestSealer { key: 0x33, fail: false };
         let mut book = Book::from_doc(StoredDoc::default(), &sealer, &mut LoadReport::default());
-        let s = Snippet::new_sensitive("银行", "acct", 100);
-        let id = s.id.clone();
-        book.entries.push(s);
-        book.set_password(&id, &PlainSecret::from_str("old-pass"), &sealer, 500, &mut fixed_key).unwrap();
+        let key_path = p(&["银行", "密码"]);
+        book.ensure_branch_path(&p(&["银行"])).unwrap();
+        book.create_secret_leaf(&key_path, &PlainSecret::from_str("old-pass"), &sealer, 500, &mut fixed_key).unwrap();
         book.save(&storage).unwrap();
 
         let pending = PlainSecret::from_str("new-pass");
-        book.begin_pending(&id, &pending, &sealer, 600, &mut fixed_key).unwrap();
+        book.begin_pending(&key_path, &pending, &sealer, 600, &mut fixed_key).unwrap();
         book.save(&storage).unwrap();
-        // Old password still pastes before confirmation, modified_at unchanged.
-        assert_eq!(book.decrypt_password(&id, &sealer).unwrap().as_str().unwrap(), "old-pass");
-        assert_eq!(book.find(&id).unwrap().modified_at, 500);
+        assert_eq!(book.decrypt_value(&key_path, &sealer).unwrap().as_str().unwrap(), "old-pass");
+        assert_eq!(book.secret_at(&key_path).unwrap().modified_at, 500);
         let text = std::fs::read_to_string(storage.path()).unwrap();
         assert!(!text.contains("new-pass"));
 
-        // Simulate crash/restart: reload pending from disk.
         let (mut book, report) = Book::load(&storage, &sealer);
         assert!(!report.has_problems());
-        assert!(book.find(&id).unwrap().has_pending());
+        assert!(book.secret_at(&key_path).unwrap().pending_enc.is_some());
         assert_eq!(book.pending_count(), 1);
-        assert_eq!(book.decrypt_password(&id, &sealer).unwrap().as_str().unwrap(), "old-pass");
-        assert_eq!(book.decrypt_pending(&id, &sealer).unwrap().as_str().unwrap(), "new-pass");
+        assert_eq!(book.decrypt_pending(&key_path, &sealer).unwrap().as_str().unwrap(), "new-pass");
 
-        // Cancel keeps old password and modified time.
-        assert!(book.cancel_pending(&id));
+        assert!(book.cancel_pending(&key_path));
         book.save(&storage).unwrap();
         let (mut book, _) = Book::load(&storage, &sealer);
-        assert!(!book.find(&id).unwrap().has_pending());
-        assert_eq!(book.find(&id).unwrap().modified_at, 500);
-        assert_eq!(book.decrypt_password(&id, &sealer).unwrap().as_str().unwrap(), "old-pass");
+        assert!(!book.secret_at(&key_path).unwrap().pending_enc.is_some());
+        assert_eq!(book.secret_at(&key_path).unwrap().modified_at, 500);
+        assert_eq!(book.decrypt_value(&key_path, &sealer).unwrap().as_str().unwrap(), "old-pass");
 
-        // Begin again then confirm: updates password, modified_at, history.
-        book.begin_pending(&id, &PlainSecret::from_str("new-pass-2"), &sealer, 700, &mut fixed_key).unwrap();
+        book.begin_pending(&key_path, &PlainSecret::from_str("new-pass-2"), &sealer, 700, &mut fixed_key).unwrap();
         book.save(&storage).unwrap();
         let (mut book, _) = Book::load(&storage, &sealer);
-        book.confirm_pending(&id, &sealer, 900, &mut fixed_key).unwrap();
+        book.confirm_pending(&key_path, &sealer, 900, &mut fixed_key).unwrap();
         book.save(&storage).unwrap();
         let (book, _) = Book::load(&storage, &sealer);
-        assert_eq!(book.decrypt_password(&id, &sealer).unwrap().as_str().unwrap(), "new-pass-2");
-        assert_eq!(book.find(&id).unwrap().modified_at, 900);
-        assert!(!book.find(&id).unwrap().has_pending());
-        let hist = &book.find(&id).unwrap().history;
+        assert_eq!(book.decrypt_value(&key_path, &sealer).unwrap().as_str().unwrap(), "new-pass-2");
+        assert_eq!(book.secret_at(&key_path).unwrap().modified_at, 900);
+        assert!(book.secret_at(&key_path).unwrap().pending_enc.is_none());
+        let hist = &book.secret_at(&key_path).unwrap().history;
         assert_eq!(hist.len(), 1);
-        let key = [0x42u8; 32];
-        assert_eq!(hist[0], hmac_fingerprint(&key, b"old-pass"));
+        assert_eq!(hist[0], hmac_fingerprint(&[0x42u8; 32], b"old-pass"));
         let file = std::fs::read_to_string(storage.path()).unwrap();
         assert!(!file.contains("old-pass"));
         assert!(!file.contains("new-pass-2"));
@@ -603,87 +1036,196 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_entry_is_skipped_without_losing_whole_library() {
+    fn corrupt_nodes_are_skipped_without_losing_tree() {
         let dir = temp_dir("corrupt");
         let path = dir.join("snippets.json");
-        let good = json!({"id":"ok","kind":"normal","name":"正常","body":"hello"});
         let content = json!({
-            "version": 1,
-            "snippets": [
-                {"id": "ok", "kind": "normal", "name": "正常", "body": "hello"},
-                {"id": 12345, "kind": "broken"},
-                "not-an-object",
-                {"id": "badkind", "kind": "???"},
-                {"id": "ok2", "name": "另一个", "body": "world"}
-            ]
+            "version": 2,
+            "root": {
+                "$uid": "root",
+                "好分支": {
+                    "$uid": "good",
+                    "账号": "ok",
+                    "$bad": "skip",
+                    "坏值": 123,
+                    "坏敏感": {"$secret": 5}
+                },
+                "直接敏感": {"$secret": "ZW5j", "$uid": "sec", "$modifiedAt": 9}
+            },
+            "usage": {"sec": {"count": 2, "lastUsed": 10}, "bad": {"nope": 1}}
         });
         std::fs::write(&path, serde_json::to_string_pretty(&content).unwrap()).unwrap();
         let storage = JsonSnippetStorage::from_path(path.clone());
         let sealer = XorTestSealer { key: 1, fail: false };
         let (book, report) = Book::load(&storage, &sealer);
-        assert_eq!(book.entries.len(), 2);
-        assert_eq!(report.skipped, 3);
+        assert_eq!(report.skipped, 3, "{report:?}");
         assert_eq!(report.errors.len(), 3);
-        assert!(book.entries.iter().any(|s| s.id == "ok2"));
-        assert!(book.entries.iter().any(|s| s.name == "正常"));
-        let _ = good;
+        let good = book.branch_at(&p(&["好分支"])).unwrap();
+        assert_eq!(good.children.len(), 1);
+        assert!(book.secret_at(&p(&["直接敏感"])).is_some());
+        assert_eq!(book.usage.get("sec").unwrap().count, 2);
+        assert_eq!(book.usage.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn dpapi_failure_degrades_sensitive_but_keeps_normal_snippets() {
+    fn dpapi_failure_degrades_secret_but_keeps_normal() {
         let dir = temp_dir("dpapi");
         let storage = JsonSnippetStorage::new(&dir);
         let good = XorTestSealer { key: 0x11, fail: false };
         let mut book = Book::from_doc(StoredDoc::default(), &good, &mut LoadReport::default());
-        let mut n = Snippet::new_normal("普通片段", "正文内容", 1);
-        n.aliases = vec!["n1".into()];
-        let nid = n.id.clone();
-        book.entries.push(n);
-        let sens = Snippet::new_sensitive("VIP", "user", 1);
-        let sid = sens.id.clone();
-        book.entries.push(sens);
-        book.set_password(&sid, &PlainSecret::from_str("top-secret"), &good, 10, &mut fixed_key).unwrap();
+        book.ensure_branch_path(&p(&["普通"])).unwrap();
+        book.create_normal_leaf(&p(&["普通", "正文"]), "正文内容").unwrap();
+        let sec = p(&["VIP", "密码"]);
+        book.ensure_branch_path(&p(&["VIP"])).unwrap();
+        book.create_secret_leaf(&sec, &PlainSecret::from_str("top-secret"), &good, 10, &mut fixed_key).unwrap();
         book.save(&storage).unwrap();
 
-        // Different user / DPAPI failure: unseal fails.
         let bad = XorTestSealer { key: 0x99, fail: true };
         let (book, report) = Book::load(&storage, &bad);
         assert!(report.key_error.is_some());
-        assert_eq!(book.entries.len(), 2);
-        assert_eq!(book.find(&nid).unwrap().body, "正文内容");
-        assert!(book.decrypt_password(&sid, &bad).is_err());
-        // Normal snippet still usable; sensitive decrypt gracefully errors.
-        let err = book.decrypt_password(&sid, &bad).unwrap_err();
+        assert_eq!(book.normal_value(&p(&["普通", "正文"])), Some("正文内容"));
+        let err = book.decrypt_value(&sec, &bad).unwrap_err();
         assert!(err.contains("DPAPI") && !err.contains("top-secret"));
-        // Mutating sensitive with failing sealer must not corrupt file.
         let mut book = book;
-        assert!(book.set_password(&sid, &PlainSecret::from_str("x"), &bad, 20, &mut fixed_key).is_err());
+        assert!(book.replace_secret(&sec, &PlainSecret::from_str("x"), &bad, 20, &mut fixed_key).is_err());
         let text = std::fs::read_to_string(storage.path()).unwrap();
         assert!(!text.contains("top-secret"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn generator_avoids_recent_history_from_book() {
+    fn generator_avoids_recent_history() {
         let sealer = XorTestSealer { key: 0x22, fail: false };
         let mut book = Book::from_doc(StoredDoc::default(), &sealer, &mut LoadReport::default());
-        let s = Snippet::new_sensitive("x", "u", 1);
-        let id = s.id.clone();
-        book.entries.push(s);
-        book.set_password(&id, &PlainSecret::from_str("old"), &sealer, 1, &mut fixed_key).unwrap();
+        let path = p(&["x", "密码"]);
+        book.ensure_branch_path(&p(&["x"])).unwrap();
+        book.create_secret_leaf(&path, &PlainSecret::from_str("old"), &sealer, 1, &mut fixed_key).unwrap();
         let (pw, _fp) = book
-            .generate_for(
-                &id,
-                &PasswordPolicy { length: 16, ..Default::default() },
-                &sealer,
-                &mut SeqRng(7),
-            )
+            .generate_for(&path, &PasswordPolicy { length: 16, ..Default::default() }, &sealer, &mut SeqRng(7))
             .unwrap();
         assert_eq!(pw.as_str().unwrap().chars().count(), 16);
-        let avoid = book.avoid_fingerprints(&id, &sealer);
-        let key = [0x42u8; 32];
-        assert!(!avoid.contains(&hmac_fingerprint(&key, pw.as_bytes())));
-        assert!(avoid.contains(&hmac_fingerprint(&key, b"old")));
+        let avoid = book.avoid_fingerprints(&path, &sealer);
+        assert!(!avoid.contains(&hmac_fingerprint(&[0x42u8; 32], pw.as_bytes())));
+        assert!(avoid.contains(&hmac_fingerprint(&[0x42u8; 32], b"old")));
+    }
+
+    #[test]
+    fn rename_and_delete_subtree_update_usage_and_index() {
+        let sealer = XorTestSealer { key: 1, fail: false };
+        let mut book = Book::from_doc(StoredDoc::default(), &sealer, &mut LoadReport::default());
+        book.ensure_branch_path(&p(&["A", "B"])).unwrap();
+        book.create_normal_leaf(&p(&["A", "B", "k1"]), "v").unwrap();
+        book.create_secret_leaf(&p(&["A", "B", "k2"]), &PlainSecret::from_str("pw"), &sealer, 1, &mut fixed_key).unwrap();
+        book.record_use(&p(&["A", "B", "k1"]), 10);
+        let old_plain_key = crate::snippets::search::plain_usage_key(&p(&["A", "B", "k1"]));
+        assert!(book.usage.contains_key(&old_plain_key));
+        book.rename_child(&p(&["A", "B"]), "k1", "renamed").unwrap();
+        assert!(book.normal_value(&p(&["A", "B", "renamed"])).is_some());
+        let new_plain_key = crate::snippets::search::plain_usage_key(&p(&["A", "B", "renamed"]));
+        assert!(book.usage.contains_key(&new_plain_key));
+        assert!(!book.usage.contains_key(&old_plain_key));
+        // Reserved / duplicate key validation.
+        assert!(book.rename_child(&p(&["A", "B"]), "renamed", "$bad").is_err());
+        assert!(book.rename_child(&p(&["A", "B"]), "renamed", "k2").is_err());
+        // Deleting branch removes nested usage too.
+        let sec_path = p(&["A", "B", "k2"]);
+        book.record_use(&sec_path, 11);
+        let sec_uid = book.secret_at(&sec_path).unwrap().uid.clone();
+        assert!(book.usage.contains_key(&sec_uid));
+        let info = book.delete_node(&p(&["A"])).unwrap();
+        assert_eq!(info.removed_nodes, 4); // A, B, renamed, k2
+        assert_eq!(info.removed_sensitive, 1);
+        assert!(book.node_at(&p(&["A"])).is_none());
+        assert!(!book.usage.contains_key(&sec_uid));
+        assert!(!book.usage.contains_key(&new_plain_key));
+        assert!(book.index.get(&p(&["A"])).is_none());
+    }
+
+    #[test]
+    fn v1_file_migrates_and_old_file_preserved() {
+        let dir = temp_dir("v1");
+        let storage = JsonSnippetStorage::new(&dir);
+        let v1 = json!({
+            "version": 1,
+            "snippets": [
+                {
+                    "id": "s1",
+                    "kind": "sensitive",
+                    "name": "常州二院 · 堡垒机",
+                    "aliases": ["HOSP001"],
+                    "tags": ["医院"],
+                    "account": "zhangsan",
+                    "address": "https://hosp.example",
+                    "passwordEnc": "ZW5j",
+                    "pendingEnc": "cGVuZA==",
+                    "pendingSince": 5,
+                    "history": ["fp"],
+                    "policy": {"length": 20},
+                    "modifiedAt": 6
+                },
+                {"id": "s2", "kind": "normal", "name": "公司地址", "body": "北京市"}
+            ],
+            "usage": {"s1": {"count": 4, "lastUsed": 100}}
+        });
+        let v1_text = serde_json::to_string_pretty(&v1).unwrap();
+        std::fs::write(storage.path(), &v1_text).unwrap();
+        let sealer = XorTestSealer { key: 7, fail: false };
+        let (book, report) = Book::load(&storage, &sealer);
+        assert!(report.migrated_v1);
+        assert_eq!(report.migration.as_ref().unwrap().migrated, 2);
+        assert!(report.migration_failed == false);
+        assert_eq!(book.normal_value(&p(&["公司地址", "正文"])), Some("北京市"));
+        assert_eq!(book.secret_at(&p(&["常州二院", "堡垒机", "密码"])).unwrap().pending_enc.as_deref(), Some("cGVuZA=="));
+        assert_eq!(book.pending_count(), 1);
+
+        // Before saving, old file is untouched.
+        assert_eq!(std::fs::read_to_string(storage.path()).unwrap(), v1_text);
+
+        storage.save_after_v1_migration(&book.to_doc()).unwrap();
+        let backup = dir.join("snippets.v1.bak.json");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), v1_text);
+        let v2_text = std::fs::read_to_string(storage.path()).unwrap();
+        let v2: Value = serde_json::from_str(&v2_text).unwrap();
+        assert_eq!(v2["version"], 2);
+        assert!(v2["root"]["常州二院"]["堡垒机"]["密码"]["$secret"].is_string());
+        // Reloading v2 is stable and no longer reports migration.
+        let (_, report2) = Book::load(&storage, &sealer);
+        assert!(!report2.migrated_v1);
+        assert!(!report2.has_problems());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_backup_failure_leaves_original_file_intact() {
+        let dir = temp_dir("v1fail");
+        let storage = JsonSnippetStorage::new(&dir);
+        let v1_text = r#"{"version":1,"snippets":[{"id":"s1","name":"A","body":"x"}]}"#;
+        std::fs::write(storage.path(), v1_text).unwrap();
+        // Make the backup target path a non-empty directory so rename fails.
+        let bak = dir.join("snippets.v1.bak.json");
+        std::fs::create_dir_all(bak.join("blocker")).unwrap();
+        let sealer = XorTestSealer { key: 1, fail: false };
+        let (book, report) = Book::load(&storage, &sealer);
+        assert!(report.migrated_v1);
+        let res = storage.save_after_v1_migration(&book.to_doc());
+        assert!(res.is_err());
+        assert_eq!(std::fs::read_to_string(storage.path()).unwrap(), v1_text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn future_version_is_unsupported_not_overwritten() {
+        let dir = temp_dir("future");
+        let storage = JsonSnippetStorage::new(&dir);
+        let txt = r#"{"version":9,"root":{}}"#;
+        std::fs::write(storage.path(), txt).unwrap();
+        let sealer = XorTestSealer { key: 1, fail: false };
+        let (book, report) = Book::load(&storage, &sealer);
+        assert!(report.unsupported.is_some());
+        assert!(report.has_problems());
+        assert_eq!(book.root.children.len(), 0);
+        assert_eq!(std::fs::read_to_string(storage.path()).unwrap(), txt);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

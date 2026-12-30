@@ -1,50 +1,34 @@
-//! Snippet data model + JSON (de)serialization helpers.
+//! Snippet library v2 data model: a nested KV tree.
 //!
-//! Only metadata (name / aliases / tags / address / account / normal body) is
-//! stored in plaintext. Sensitive payloads live exclusively as base64 DPAPI
-//! ciphertext strings (`passwordEnc` / `pendingEnc`); history is HMAC-SHA256
-//! fingerprints only. `snippets.json` is NOT an encrypted database.
+//! Node forms (on disk, inside `snippets.json`):
+//! - branch  = JSON object; reserved keys `$uid` (stable UUID), `$id` (ID/alias array)
+//! - normal leaf = JSON string
+//! - secret leaf = JSON object `{ "$secret": "<base64 DPAPI ciphertext>", "$uid": ...,
+//!   "$modifiedAt": ..., "$pending": ..., "$pendingSince": ..., "$history": [...],
+//!   "$policy": {...} }`
+//!
+//! User keys beginning with `$` are illegal. The tree is structurally transparent:
+//! branch structure, key names and normal leaf values are plaintext; only secret
+//! leaf payloads (and pending password candidates / history fingerprints) are
+//! protected. `snippets.json` is NOT an encrypted database.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::snippets::crypto::sha256;
 
 pub const SNIPPETS_FILE: &str = "snippets.json";
-pub const SNIPPET_FILE_VERSION: u32 = 1;
+pub const V1_BACKUP_FILE: &str = "snippets.v1.bak.json";
+pub const SNIPPET_FILE_VERSION: u32 = 2;
 pub const HISTORY_LIMIT: usize = 5;
+pub const MAX_DEPTH: usize = 16;
+pub const ROOT_BREADCRUMB: &str = "根层";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum SnippetKind {
-    #[default]
-    Normal,
-    Sensitive,
-}
-
-impl SnippetKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SnippetKind::Normal => "normal",
-            SnippetKind::Sensitive => "sensitive",
-        }
-    }
-    pub fn label(self) -> &'static str {
-        match self {
-            SnippetKind::Normal => "普通",
-            SnippetKind::Sensitive => "敏感",
-        }
-    }
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "normal" | "普通" | "plain" => Some(SnippetKind::Normal),
-            "sensitive" | "敏感" | "secret" => Some(SnippetKind::Sensitive),
-            _ => None,
-        }
-    }
-}
-
-/// Per-entry password generation policy.
+/// Per-secret password generation policy (stored as `$policy` on secret leaves).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PasswordPolicy {
@@ -105,160 +89,507 @@ impl PasswordPolicy {
     }
 }
 
-fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
 
-static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+static UID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-pub fn new_snippet_id() -> String {
-    let now = now_ms() as u64;
-    let n = ID_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let pid = std::process::id() as u64;
-    format!("s{:x}{:x}{:x}", now & 0xffff_ffff, pid & 0xffff, n)
+/// Generate a stable UUID-shaped identifier for a node. Written to disk on save so
+/// frecency history stays attached across renames / restarts.
+pub fn new_uid() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let n = UID_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let pid = std::process::id();
+    let mut seed = Vec::with_capacity(32);
+    seed.extend_from_slice(&nanos.to_le_bytes());
+    seed.extend_from_slice(&(pid as u64).to_le_bytes());
+    seed.extend_from_slice(&n.to_le_bytes());
+    let h = sha256(&seed);
+    let b = &h[..16];
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-4{:01x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], (b[6] & 0x0f), b[7],
+        (b[8] & 0x3f) | 0x80, b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
 }
 
-/// One snippet entry. Sensitive entries keep only ciphertext; `body` is forced
-/// empty for them. Use `Debug` carefully: no plaintext secret is present here,
-/// but keep ciphertext out of logs anyway.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Snippet {
-    pub id: String,
-    #[serde(default)]
-    pub kind: SnippetKind,
-    #[serde(default)]
-    pub name: String,
-    /// User-defined stable IDs / aliases (e.g. hospital IDs), searchable and
-    /// prioritized above pinyin matches when exact/prefix.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub aliases: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tags: Vec<String>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub address: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub account: String,
-    /// Normal snippet plaintext body. Always empty for sensitive entries.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub body: String,
-    /// base64(DPAPI(password)) for sensitive entries.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub password_enc: Option<String>,
-    /// base64(DPAPI(pending password)) waiting for user confirmation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NodeKind {
+    Branch,
+    Normal,
+    Secret,
+}
+
+impl NodeKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            NodeKind::Branch => "分支",
+            NodeKind::Normal => "普通",
+            NodeKind::Secret => "敏感",
+        }
+    }
+    pub fn emoji(self) -> &'static str {
+        match self {
+            NodeKind::Branch => "📁",
+            NodeKind::Normal => "📋",
+            NodeKind::Secret => "🔒",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Branch {
+    pub uid: String,
+    /// ID/alias list attached to this branch; participates in full-path search.
+    pub ids: Vec<String>,
+    pub children: BTreeMap<String, Node>,
+}
+
+impl Default for Branch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Branch {
+    pub fn new() -> Self {
+        Self { uid: new_uid(), ids: Vec::new(), children: BTreeMap::new() }
+    }
+
+    /// Number of direct children.
+    pub fn child_count(&self) -> usize {
+        self.children.len()
+    }
+
+    /// Total number of descendants (branches + leaves) under this branch.
+    pub fn descendant_count(&self) -> usize {
+        self.children.values().map(|n| 1 + n.descendant_count()).sum()
+    }
+
+    /// Whether any descendant is a secret leaf (branch itself is not a leaf).
+    pub fn has_secret_descendant(&self) -> bool {
+        self.children.values().any(|n| match n {
+            Node::Secret(_) => true,
+            Node::Branch(b) => b.has_secret_descendant(),
+            Node::Leaf(_) => false,
+        })
+    }
+
+    /// Children keys in the deterministic browsing order: branches first, then
+    /// leaves, each group sorted by key (BTreeMap order).
+    pub fn ordered_child_keys(&self) -> Vec<String> {
+        let mut branches: Vec<String> = Vec::new();
+        let mut leaves: Vec<String> = Vec::new();
+        for (k, v) in &self.children {
+            match v {
+                Node::Branch(_) => branches.push(k.clone()),
+                _ => leaves.push(k.clone()),
+            }
+        }
+        branches.extend(leaves);
+        branches
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretLeaf {
+    pub uid: String,
+    pub ids: Vec<String>,
+    /// base64(DPAPI(secret)) — never plaintext.
+    pub secret_enc: String,
+    /// base64(DPAPI(pending candidate)) waiting for user confirmation.
     pub pending_enc: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_since: Option<i64>,
-    /// HMAC-SHA256 fingerprints of recent passwords (never plaintext).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// HMAC-SHA256 fingerprints of recent secrets (never plaintext).
     pub history: Vec<String>,
-    #[serde(default)]
     pub policy: PasswordPolicy,
-    #[serde(default = "now_ms")]
-    pub created_at: i64,
-    #[serde(default = "now_ms")]
     pub modified_at: i64,
 }
 
-impl Snippet {
-    pub fn new_normal(name: &str, body: &str, now: i64) -> Self {
-        Self {
-            id: new_snippet_id(),
-            kind: SnippetKind::Normal,
-            name: name.to_string(),
-            aliases: Vec::new(),
-            tags: Vec::new(),
-            address: String::new(),
-            account: String::new(),
-            body: body.to_string(),
-            password_enc: None,
-            pending_enc: None,
-            pending_since: None,
-            history: Vec::new(),
-            policy: PasswordPolicy::default(),
-            created_at: now,
-            modified_at: now,
-        }
-    }
-
-    pub fn new_sensitive(name: &str, account: &str, now: i64) -> Self {
-        Self {
-            id: new_snippet_id(),
-            kind: SnippetKind::Sensitive,
-            name: name.to_string(),
-            aliases: Vec::new(),
-            tags: Vec::new(),
-            address: String::new(),
-            account: account.to_string(),
-            body: String::new(),
-            password_enc: None,
-            pending_enc: None,
-            pending_since: None,
-            history: Vec::new(),
-            policy: PasswordPolicy::default(),
-            created_at: now,
-            modified_at: now,
-        }
-    }
-
-    pub fn is_sensitive(&self) -> bool {
-        self.kind == SnippetKind::Sensitive
-    }
-
-    pub fn has_password(&self) -> bool {
-        self.password_enc.is_some()
-    }
-
-    pub fn has_pending(&self) -> bool {
-        self.pending_enc.is_some()
-    }
-
-    /// Short non-secret subtitle used in result rows. Never includes a password.
-    pub fn subtitle(&self) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        parts.push(self.kind.label().to_string());
-        if self.has_pending() {
-            parts.push("待确认改密".to_string());
-        }
-        if !self.account.trim().is_empty() {
-            parts.push(format!("账号 {}", self.account.trim()));
-        }
-        if let Some(alias) = self.aliases.iter().map(|s| s.trim()).find(|s| !s.is_empty()) {
-            parts.push(format!("ID {alias}"));
-        }
-        if !self.tags.is_empty() {
-            let tag_text: Vec<&str> = self.tags.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-            if !tag_text.is_empty() {
-                parts.push(tag_text.join(" #"));
-            }
-        }
-        if !self.is_sensitive() && !self.body.trim().is_empty() {
-            let preview: String = self.body.trim().chars().take(18).collect();
-            parts.push(preview);
-        }
-        parts.join(" · ")
-    }
-}
-
-impl fmt::Debug for Snippet {
+impl fmt::Debug for SecretLeaf {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Snippet")
-            .field("id", &self.id)
-            .field("kind", &self.kind)
-            .field("name", &self.name)
-            .field("aliases", &self.aliases)
-            .field("tags", &self.tags)
-            .field("has_password", &self.password_enc.is_some())
+        f.debug_struct("SecretLeaf")
+            .field("uid", &self.uid)
+            .field("ids", &self.ids)
+            .field("has_secret", &!self.secret_enc.is_empty())
             .field("has_pending", &self.pending_enc.is_some())
+            .field("pending_since", &self.pending_since)
+            .field("history_len", &self.history.len())
+            .field("modified_at", &self.modified_at)
             .finish()
     }
 }
 
-/// Parsed alias/tag list from comma/Chinese-comma/newline separated input.
+impl SecretLeaf {
+    pub fn new(enc: String, now: i64) -> Self {
+        Self {
+            uid: new_uid(),
+            ids: Vec::new(),
+            secret_enc: enc,
+            pending_enc: None,
+            pending_since: None,
+            history: Vec::new(),
+            policy: PasswordPolicy::default(),
+            modified_at: now,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Node {
+    Branch(Branch),
+    Leaf(String),
+    Secret(SecretLeaf),
+}
+
+impl fmt::Debug for Node {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Node::Branch(b) => f.debug_tuple("Branch").field(b).finish(),
+            Node::Leaf(v) => f.debug_tuple("Leaf").field(v).finish(),
+            Node::Secret(s) => f.debug_tuple("Secret").field(s).finish(),
+        }
+    }
+}
+
+impl Node {
+    pub fn kind(&self) -> NodeKind {
+        match self {
+            Node::Branch(_) => NodeKind::Branch,
+            Node::Leaf(_) => NodeKind::Normal,
+            Node::Secret(_) => NodeKind::Secret,
+        }
+    }
+    pub fn is_branch(&self) -> bool {
+        matches!(self, Node::Branch(_))
+    }
+    pub fn as_branch(&self) -> Option<&Branch> {
+        match self {
+            Node::Branch(b) => Some(b),
+            _ => None,
+        }
+    }
+    pub fn as_branch_mut(&mut self) -> Option<&mut Branch> {
+        match self {
+            Node::Branch(b) => Some(b),
+            _ => None,
+        }
+    }
+    pub fn as_secret(&self) -> Option<&SecretLeaf> {
+        match self {
+            Node::Secret(s) => Some(s),
+            _ => None,
+        }
+    }
+    pub fn as_secret_mut(&mut self) -> Option<&mut SecretLeaf> {
+        match self {
+            Node::Secret(s) => Some(s),
+            _ => None,
+        }
+    }
+    pub fn uid(&self) -> Option<&str> {
+        match self {
+            Node::Branch(b) => Some(&b.uid),
+            Node::Secret(s) => Some(&s.uid),
+            Node::Leaf(_) => None,
+        }
+    }
+    pub fn ids(&self) -> &[String] {
+        match self {
+            Node::Branch(b) => &b.ids,
+            Node::Secret(s) => &s.ids,
+            Node::Leaf(_) => &[],
+        }
+    }
+    pub fn has_pending(&self) -> bool {
+        matches!(self, Node::Secret(s) if s.pending_enc.is_some())
+    }
+    pub fn has_secret_in_subtree(&self) -> bool {
+        match self {
+            Node::Secret(_) => true,
+            Node::Branch(b) => b.has_secret_descendant(),
+            Node::Leaf(_) => false,
+        }
+    }
+    pub fn descendant_count(&self) -> usize {
+        match self {
+            Node::Branch(b) => b.descendant_count(),
+            _ => 0,
+        }
+    }
+
+    /// Normal leaf string or secret ciphertext wrapper serialized to JSON.
+    pub fn to_json(&self) -> Value {
+        match self {
+            Node::Leaf(v) => Value::String(v.clone()),
+            Node::Branch(b) => b.to_json(),
+            Node::Secret(s) => s.to_json(),
+        }
+    }
+}
+
+impl Branch {
+    pub fn to_json(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("$uid".to_string(), Value::String(self.uid.clone()));
+        if !self.ids.is_empty() {
+            map.insert(
+                "$id".to_string(),
+                Value::Array(self.ids.iter().map(|s| Value::String(s.clone())).collect()),
+            );
+        }
+        for (k, v) in &self.children {
+            map.insert(k.clone(), v.to_json());
+        }
+        Value::Object(map)
+    }
+}
+
+impl SecretLeaf {
+    pub fn to_json(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("$secret".to_string(), Value::String(self.secret_enc.clone()));
+        map.insert("$uid".to_string(), Value::String(self.uid.clone()));
+        if !self.ids.is_empty() {
+            map.insert(
+                "$id".to_string(),
+                Value::Array(self.ids.iter().map(|s| Value::String(s.clone())).collect()),
+            );
+        }
+        map.insert("$modifiedAt".to_string(), Value::Number(self.modified_at.into()));
+        if let Some(p) = &self.pending_enc {
+            map.insert("$pending".to_string(), Value::String(p.clone()));
+        }
+        if let Some(s) = self.pending_since {
+            map.insert("$pendingSince".to_string(), Value::Number(s.into()));
+        }
+        if !self.history.is_empty() {
+            map.insert(
+                "$history".to_string(),
+                Value::Array(self.history.iter().map(|s| Value::String(s.clone())).collect()),
+            );
+        }
+        if self.policy != PasswordPolicy::default() {
+            map.insert("$policy".to_string(), serde_json::to_value(&self.policy).unwrap_or(Value::Null));
+        }
+        Value::Object(map)
+    }
+}
+
+/// Validate a user-visible key name. Reserved keys begin with `$`.
+pub fn validate_key(key: &str) -> Result<(), String> {
+    if key.is_empty() {
+        return Err("键名不能为空".to_string());
+    }
+    if key.trim() != key {
+        return Err("键名首尾不能有空白".to_string());
+    }
+    if key.starts_with('$') {
+        return Err("键名不能以 $ 开头（保留键）".to_string());
+    }
+    if key.chars().any(|c| c.is_control() || c == '\u{1f}') {
+        return Err("键名包含非法控制字符".to_string());
+    }
+    Ok(())
+}
+
+/// Parsing report for tolerant per-node loading.
+#[derive(Clone, Debug, Default)]
+pub struct ParseReport {
+    pub skipped: usize,
+    pub errors: Vec<String>,
+}
+
+impl ParseReport {
+    pub fn skip(&mut self, path: &str, reason: impl Into<String>) {
+        self.skipped += 1;
+        let where_ = if path.is_empty() { ROOT_BREADCRUMB } else { path };
+        self.errors.push(format!("{where_}：{}", reason.into()));
+    }
+    pub fn has_problems(&self) -> bool {
+        self.skipped > 0
+    }
+}
+
+fn path_display(path: &[String]) -> String {
+    if path.is_empty() {
+        ROOT_BREADCRUMB.to_string()
+    } else {
+        path.join(" › ")
+    }
+}
+
+fn parse_ids(v: &Value) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    match v {
+        Value::Array(arr) => {
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| "$id 必须是字符串数组".to_string())?;
+                let t = s.trim();
+                if !t.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                    out.push(t.to_string());
+                }
+            }
+        }
+        Value::String(s) => {
+            for part in split_list(s) {
+                if !out.iter().any(|x| x.eq_ignore_ascii_case(&part)) {
+                    out.push(part);
+                }
+            }
+        }
+        _ => return Err("$id 必须是字符串数组".to_string()),
+    }
+    Ok(out)
+}
+
+fn parse_branch_obj(obj: &Map<String, Value>, depth: usize, report: &mut ParseReport, path: &[String]) -> Result<Branch, String> {
+    if depth > MAX_DEPTH {
+        return Err(format!("超过最大深度 {MAX_DEPTH} 层"));
+    }
+    let mut branch = Branch::new();
+    if let Some(v) = obj.get("$uid") {
+        match v.as_str().filter(|s| !s.trim().is_empty()) {
+            Some(s) => branch.uid = s.trim().to_string(),
+            None => {
+                report.skip(&path_display(path), "$uid 必须是非空字符串，已重新生成");
+            }
+        }
+    }
+    if let Some(v) = obj.get("$id") {
+        match parse_ids(v) {
+            Ok(ids) => branch.ids = ids,
+            Err(e) => {
+                report.skip(&path_display(path), e);
+            }
+        }
+    }
+    for (k, v) in obj {
+        if k.starts_with('$') {
+            if k != "$uid" && k != "$id" {
+                report.skip(&path_display(path), format!("未知保留键 {k}，已跳过"));
+            }
+            continue;
+        }
+        if let Err(e) = validate_key(k) {
+            report.skip(&path_display(path), format!("键 {k:?} 非法：{e}，已跳过"));
+            continue;
+        }
+        let mut child_path = path.to_vec();
+        child_path.push(k.clone());
+        match parse_node(v, depth + 1, report, &child_path) {
+            Ok(node) => {
+                branch.children.insert(k.clone(), node);
+            }
+            Err(e) => report.skip(&path_display(&child_path), format!("{e}，已跳过")),
+        }
+    }
+    Ok(branch)
+}
+
+fn parse_secret_obj(obj: &Map<String, Value>, report: &mut ParseReport, path: &[String]) -> Result<SecretLeaf, String> {
+    let sec = obj
+        .get("$secret")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "$secret 必须是非空密文字符串".to_string())?;
+    let mut leaf = SecretLeaf::new(sec.trim().to_string(), 0);
+    for (k, v) in obj {
+        match k.as_str() {
+            "$secret" => {}
+            "$uid" => match v.as_str().filter(|s| !s.trim().is_empty()) {
+                Some(s) => leaf.uid = s.trim().to_string(),
+                None => report.skip(&path_display(path), "$uid 必须是非空字符串，已重新生成"),
+            },
+            "$id" => match parse_ids(v) {
+                Ok(ids) => leaf.ids = ids,
+                Err(e) => report.skip(&path_display(path), e),
+            },
+            "$modifiedAt" => match v.as_i64() {
+                Some(n) => leaf.modified_at = n,
+                None => report.skip(&path_display(path), "$modifiedAt 必须是整数，已忽略"),
+            },
+            "$pending" => match v.as_str().filter(|s| !s.trim().is_empty()) {
+                Some(s) => leaf.pending_enc = Some(s.to_string()),
+                None => report.skip(&path_display(path), "$pending 必须是密文字符串，已忽略"),
+            },
+            "$pendingSince" => match v.as_i64() {
+                Some(n) => leaf.pending_since = Some(n),
+                None => report.skip(&path_display(path), "$pendingSince 必须是整数，已忽略"),
+            },
+            "$history" => match v.as_array() {
+                Some(arr) => {
+                    let ok = arr.iter().all(|x| x.is_string());
+                    if ok {
+                        leaf.history = arr
+                            .iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .take(64)
+                            .collect();
+                    } else {
+                        report.skip(&path_display(path), "$history 必须是字符串数组，已忽略");
+                    }
+                }
+                None => report.skip(&path_display(path), "$history 必须是字符串数组，已忽略"),
+            },
+            "$policy" => {
+                if let Ok(p) = serde_json::from_value::<PasswordPolicy>(v.clone()) {
+                    leaf.policy = p;
+                } else {
+                    report.skip(&path_display(path), "$policy 无效，已使用默认策略");
+                }
+            }
+            other if other.starts_with('$') => {
+                return Err(format!("敏感叶含未知保留键 {other}"));
+            }
+            other => {
+                return Err(format!("敏感叶不能包含普通键 {other}"));
+            }
+        }
+    }
+    Ok(leaf)
+}
+
+fn parse_node(v: &Value, depth: usize, report: &mut ParseReport, path: &[String]) -> Result<Node, String> {
+    if depth > MAX_DEPTH {
+        return Err(format!("超过最大深度 {MAX_DEPTH} 层"));
+    }
+    match v {
+        Value::String(s) => Ok(Node::Leaf(s.clone())),
+        Value::Object(obj) => {
+            if obj.contains_key("$secret") {
+                parse_secret_obj(obj, report, path).map(Node::Secret)
+            } else {
+                parse_branch_obj(obj, depth, report, path).map(Node::Branch)
+            }
+        }
+        _ => Err("节点只能是字符串（普通叶）、对象（分支）或 $secret 对象（敏感叶）".to_string()),
+    }
+}
+
+/// Parse a root branch value tolerantly. Fatal only when the root itself is not an
+/// object; bad descendants are skipped and reported in `report`.
+pub fn parse_root(value: &Value, report: &mut ParseReport) -> Result<Branch, String> {
+    let obj = value.as_object().ok_or_else(|| "root 必须是对象".to_string())?;
+    if obj.contains_key("$secret") {
+        return Err("root 不能是敏感叶".to_string());
+    }
+    parse_branch_obj(obj, 0, report, &[])
+}
+
+/// Parse an arbitrary node subtree (used by tests / helpers).
+pub fn parse_node_at(value: &Value, depth: usize, report: &mut ParseReport, path: &[String]) -> Result<Node, String> {
+    parse_node(value, depth, report, path)
+}
+
+/// Parse alias/tag list from comma/Chinese-comma/newline separated input.
 pub fn split_list(input: &str) -> Vec<String> {
     let mut out = Vec::new();
     for part in input.split(|c: char| c == ',' || c == '，' || c == ';' || c == '；' || c == '\n') {
@@ -275,7 +606,7 @@ pub fn join_list(items: &[String]) -> String {
 }
 
 /// Allowed address protocols: http / https only (whitelist, no arbitrary
-/// ShellExecute protocols such as file:, javascript:, ms-settings:, etc.).
+/// ShellExecute protocols such as file:, javascript:, etc.).
 pub fn is_allowed_address(addr: &str) -> bool {
     let s = addr.trim();
     if s.is_empty() || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
@@ -295,36 +626,7 @@ pub fn is_allowed_address(addr: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn snippet_roundtrip_serialization_and_defaults() {
-        let mut s = Snippet::new_sensitive("医院A", "zhangsan", 1000);
-        s.aliases = vec!["hosp-a".into(), "SR001".into()];
-        s.tags = vec!["医院".into()];
-        s.address = "https://example.com".into();
-        s.password_enc = Some("ZW5j".into());
-        s.pending_enc = Some("cGVuZA==".into());
-        s.pending_since = Some(2000);
-        let json = serde_json::to_string(&s).unwrap();
-        assert!(json.contains("\"kind\":\"sensitive\""));
-        assert!(json.contains("\"passwordEnc\":\"ZW5j\""));
-        assert!(json.contains("\"pendingSince\":2000"));
-        let back: Snippet = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.name, "医院A");
-        assert_eq!(back.kind, SnippetKind::Sensitive);
-        assert_eq!(back.aliases, vec!["hosp-a", "SR001"]);
-        assert_eq!(back.policy, PasswordPolicy::default());
-        assert_eq!(back.password_enc.as_deref(), Some("ZW5j"));
-        assert_eq!(back.pending_since, Some(2000));
-
-        let minimal = r#"{"id":"x","name":"n"}"#;
-        let s: Snippet = serde_json::from_str(minimal).unwrap();
-        assert_eq!(s.kind, SnippetKind::Normal);
-        assert_eq!(s.policy.length, 16);
-        assert!(s.policy.exclude_ambiguous);
-        assert_eq!(s.created_at > 0, true);
-        assert!(!format!("{s:?}").contains("ZW5j"));
-    }
+    use serde_json::json;
 
     #[test]
     fn policy_summary_and_normalization() {
@@ -353,5 +655,115 @@ mod tests {
     fn split_and_join_lists_dedup() {
         assert_eq!(split_list("a, b，A；c\n"), vec!["a", "b", "c"]);
         assert_eq!(join_list(&["a".into(), "b".into()]), "a，b");
+    }
+
+    #[test]
+    fn reserved_key_validation() {
+        assert!(validate_key("账号").is_ok());
+        assert!(validate_key("hosp-1").is_ok());
+        assert!(validate_key("$id").is_err());
+        assert!(validate_key("$secret").is_err());
+        assert!(validate_key("").is_err());
+        assert!(validate_key(" a ").is_err());
+        assert!(validate_key("a\nb").is_err());
+    }
+
+    #[test]
+    fn tree_roundtrip_serialization() {
+        let mut root = Branch::new();
+        let mut hos = Branch::new();
+        hos.ids = vec!["HOSP001".into(), "常州二院".into()];
+        hos.children.insert("账号".into(), Node::Leaf("zhangsan".into()));
+        host_secret(&mut hos, "密码", "ZW5j", 1234);
+        root.children.insert("常州二院".into(), Node::Branch(hos));
+        let v = root.to_json();
+        assert!(v["常州二院"]["$uid"].is_string());
+        assert_eq!(v["常州二院"]["$id"][0], "HOSP001");
+        assert_eq!(v["常州二院"]["账号"], "zhangsan");
+        assert_eq!(v["常州二院"]["密码"]["$secret"], "ZW5j");
+        let mut report = ParseReport::default();
+        let back = parse_root(&v, &mut report).unwrap();
+        assert!(!report.has_problems());
+        assert_eq!(back.children["常州二院"].to_json(), v["常州二院"]);
+        assert_eq!(format!("{back:?}").contains("ZW5j"), false);
+    }
+
+    fn host_secret(branch: &mut Branch, key: &str, enc: &str, now: i64) {
+        let mut s = SecretLeaf::new(enc.to_string(), now);
+        s.uid = "11111111-1111-4111-8111-111111111111".into();
+        s.ids = vec!["P1".into()];
+        s.pending_enc = Some("cGVuZA==".into());
+        s.pending_since = Some(now + 1);
+        s.history = vec!["fp1".into()];
+        branch.children.insert(key.into(), Node::Secret(s));
+    }
+
+    #[test]
+    fn tolerant_parse_skips_bad_nodes_and_reports() {
+        let v = json!({
+            "$uid": "root-uid",
+            "好分支": {
+                "$id": ["A1"],
+                "账号": "ok",
+                "$badmeta": "x",
+                "$用户键": "bad",
+                "深": {"再深": {"太深": 123}},
+                "坏值": 42,
+                "坏敏感": {"$secret": 123},
+                "含普通键的敏感": {"$secret": "ZW5j", "账号": "leak"},
+                "数组": ["x"]
+            },
+            "密码": {"$secret": "ZW5j", "$uid": "u1", "$modifiedAt": 9},
+            "顶层坏": true
+        });
+        let mut report = ParseReport::default();
+        let root = parse_root(&v, &mut report).unwrap();
+        assert_eq!(root.uid, "root-uid");
+        let good = root.children["好分支"].as_branch().unwrap();
+        assert_eq!(good.children.len(), 2);
+        assert!(good.children.contains_key("账号"));
+        assert!(good.children.contains_key("深"));
+        assert!(!good.children.contains_key("坏值"));
+        assert!(!good.children.contains_key("坏敏感"));
+        assert!(!good.children.contains_key("含普通键的敏感"));
+        assert!(!good.children.contains_key("$用户键"));
+        assert!(root.children.contains_key("密码"));
+        assert!(!root.children.contains_key("顶层坏"));
+        assert!(report.skipped >= 8, "skipped={} errs={:?}", report.skipped, report.errors);
+        assert!(report.errors.iter().any(|e| e.contains("$")));
+    }
+
+    #[test]
+    fn depth_limit_is_enforced() {
+        let mut leaf = Value::String("v".into());
+        for _ in 0..17 {
+            let mut m = Map::new();
+            m.insert("k".into(), leaf);
+            leaf = Value::Object(m);
+        }
+        let mut report = ParseReport::default();
+        let root = parse_root(&leaf, &mut report).unwrap();
+        assert!(report.skipped > 0);
+        // Remaining chain is at most MAX_DEPTH edges deep.
+        let mut b = &root;
+        let mut depth = 0;
+        while let Some(child) = b.children.values().next() {
+            depth += 1;
+            match child {
+                Node::Branch(bb) => b = bb,
+                _ => break,
+            }
+        }
+        assert!(depth <= MAX_DEPTH, "depth={depth}");
+    }
+
+    #[test]
+    fn new_uid_shape_and_uniqueness() {
+        let a = new_uid();
+        let b = new_uid();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 36);
+        assert_eq!(a.as_bytes()[14], b'4');
+        assert!(matches!(a.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
     }
 }
