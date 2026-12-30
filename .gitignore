@@ -10,3 +10,9 @@ CODEBUDDY.md
 # WorkBuddy 的项目记忆与诊断留痕（非源码）
 .workbuddy/
 .workbuddy-ai/
+
+# AI 工具技能包与会话留痕（非源码）
+.agents/
+.claude/
+skills-lock.json
+*.miora
