@@ -7,7 +7,25 @@
 //!   leave-empty means unchanged; input replaces on save.
 
 use xon_core::snippets::generator::zeroize_string;
-use xon_core::snippets::model::PasswordPolicy;
+use xon_core::snippets::model::{validate_key, PasswordPolicy, MAX_DEPTH};
+use xon_core::snippets::storage::{Book, LoadReport, SecretSealer, SnippetStorage};
+use xon_core::snippets::PlainSecret;
+
+/// Result of persisting committed form state at a save point (field commit,
+/// kind/policy toggle, close, hide or retry). Partial field edits live only in
+/// the edit buffer and are never written unless committed with Enter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FormSaveOutcome {
+    /// Nothing changed, nothing written.
+    Noop,
+    /// Validation failed (key/value missing or malformed); message shown in form.
+    Invalid(String),
+    /// Written to storage (atomic write + `.bak`).
+    Saved { mode_changed: bool, next_mode: Option<FormMode>, clear_secret_input: bool },
+    /// Write failed; in-memory book was rolled back to the pre-call snapshot and
+    /// the message must be shown while keeping the form open for retry.
+    Failed(String),
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FormMode {
@@ -55,6 +73,9 @@ pub struct FormState {
     pub active: usize,
     pub editing: bool,
     pub editing_field: Option<FormField>,
+    /// Uncommitted edit-buffer text kept in memory while the window is hidden
+    /// mid-edit (never written; restored on show; cleared on commit/cancel).
+    pub edit_draft: Option<String>,
     pub has_pending: bool,
     pub status: Option<String>,
 }
@@ -70,6 +91,7 @@ impl FormState {
             active: 0,
             editing: false,
             editing_field: None,
+            edit_draft: None,
             has_pending: false,
             status: None,
         }
@@ -85,6 +107,7 @@ impl FormState {
             active: 0,
             editing: false,
             editing_field: None,
+            edit_draft: None,
             has_pending: false,
             status: None,
         }
@@ -100,6 +123,7 @@ impl FormState {
             active: 0,
             editing: false,
             editing_field: None,
+            edit_draft: None,
             has_pending,
             status: None,
         }
@@ -107,6 +131,151 @@ impl FormState {
 
     pub fn clear_value_input(&mut self) {
         zeroize_string(&mut self.value_input);
+    }
+
+    pub fn clear_edit_draft(&mut self) {
+        if let Some(mut d) = self.edit_draft.take() {
+            zeroize_string(&mut d);
+        }
+    }
+
+    /// Persist the committed form state. `hint` is `Some(field)` when called
+    /// right after the user committed that field, so validation reasons are
+    /// reported in-form; `None` for silent flush on close/hide/toggle.
+    ///
+    /// Secret values are encrypted only when `value_input` holds a committed
+    /// input; partial typing lives in the top edit buffer and never reaches
+    /// this function. On storage failure the in-memory book is rolled back to
+    /// the pre-call snapshot so a retry recomputes the same diff.
+    pub fn save(
+        &self,
+        book: &mut Book,
+        sealer: &dyn SecretSealer,
+        now: i64,
+        storage: &dyn SnippetStorage,
+        random: &mut dyn FnMut() -> [u8; 32],
+        hint: Option<FormField>,
+    ) -> FormSaveOutcome {
+        let snapshot = book.to_doc();
+        let mut changed = false;
+        let mut mode_changed = false;
+        let mut next_mode: Option<FormMode> = None;
+        let mut clear_secret_input = false;
+        let res: Result<Option<String>, String> = (|| {
+            match &self.mode {
+                FormMode::New { parent } => {
+                    let key = self.key.trim();
+                    let show_hint = matches!(hint, Some(FormField::Key) | Some(FormField::Value));
+                    if key.is_empty() {
+                        return Ok(if hint == Some(FormField::Key) { Some("键名不能为空".to_string()) } else { None });
+                    }
+                    if let Err(e) = validate_key(key) {
+                        return Ok(if show_hint { Some(format!("键名不合法：{e}")) } else { None });
+                    }
+                    let Some(parent_branch) = book.branch_at(parent) else {
+                        return Ok(if show_hint { Some("父分支不存在".to_string()) } else { None });
+                    };
+                    if parent_branch.children.contains_key(key) {
+                        return Ok(if show_hint { Some("同层已存在同名键".to_string()) } else { None });
+                    }
+                    if parent.len() + 1 > MAX_DEPTH {
+                        return Ok(if show_hint { Some(format!("超过最大深度 {MAX_DEPTH} 层")) } else { None });
+                    }
+                    if self.value_input.is_empty() {
+                        let msg = match hint {
+                            Some(FormField::Key) => Some(if self.is_secret { "请继续输入敏感值（必填）" } else { "请继续输入值" }.to_string()),
+                            Some(FormField::Value) => Some(if self.is_secret { "敏感值不能为空" } else { "值不能为空" }.to_string()),
+                            _ => None,
+                        };
+                        return Ok(msg);
+                    }
+                    let mut path = parent.clone();
+                    path.push(key.to_string());
+                    if self.is_secret {
+                        let mut tmp = self.value_input.clone();
+                        let sec = PlainSecret::from_str(&tmp);
+                        zeroize_string(&mut tmp);
+                        book.create_secret_leaf(&path, &sec, sealer, now, random)?;
+                        book.set_secret_policy(&path, &self.policy.normalized())?;
+                        clear_secret_input = true;
+                    } else {
+                        book.create_normal_leaf(&path, &self.value_input)?;
+                    }
+                    next_mode = Some(FormMode::EditLeaf { path });
+                    mode_changed = true;
+                    changed = true;
+                    Ok(None)
+                }
+                FormMode::Rename { parent, old_key } => {
+                    let key = self.key.trim();
+                    if key == old_key {
+                        return Ok(None);
+                    }
+                    let show_hint = hint == Some(FormField::Key);
+                    if let Err(e) = validate_key(key) {
+                        return Ok(if show_hint { Some(format!("键名不合法：{e}")) } else { None });
+                    }
+                    match book.rename_child(parent, old_key, key) {
+                        Ok(()) => {
+                            next_mode = Some(FormMode::Rename { parent: parent.clone(), old_key: key.to_string() });
+                            mode_changed = true;
+                            changed = true;
+                            Ok(None)
+                        }
+                        Err(e) => Ok(if show_hint { Some(format!("重命名失败：{e}")) } else { None }),
+                    }
+                }
+                FormMode::EditLeaf { path } => {
+                    match book.node_at(path).map(|n| n.kind()) {
+                        Some(xon_core::snippets::model::NodeKind::Normal) => {
+                            let cur = book.normal_value(path).unwrap_or("").to_string();
+                            if cur != self.value_input {
+                                book.set_normal_value(path, &self.value_input)?;
+                                changed = true;
+                            }
+                        }
+                        Some(xon_core::snippets::model::NodeKind::Secret) => {
+                            let policy = self.policy.normalized();
+                            if book.secret_at(path).map(|s| s.policy.clone()) != Some(policy.clone()) {
+                                book.set_secret_policy(path, &policy)?;
+                                changed = true;
+                            }
+                            if !self.value_input.is_empty() {
+                                let mut tmp = self.value_input.clone();
+                                let sec = PlainSecret::from_str(&tmp);
+                                zeroize_string(&mut tmp);
+                                book.replace_secret(path, &sec, sealer, now, random)?;
+                                clear_secret_input = true;
+                                changed = true;
+                            }
+                        }
+                        _ => return Err("目标不是叶节点".to_string()),
+                    }
+                    Ok(None)
+                }
+            }
+        })();
+        match res {
+            Ok(Some(msg)) => FormSaveOutcome::Invalid(msg),
+            Ok(None) => {
+                if !changed {
+                    return FormSaveOutcome::Noop;
+                }
+                match book.save(storage) {
+                    Ok(()) => FormSaveOutcome::Saved { mode_changed, next_mode, clear_secret_input },
+                    Err(e) => {
+                        let mut report = LoadReport::default();
+                        *book = Book::from_doc(snapshot, sealer, &mut report);
+                        FormSaveOutcome::Failed(format!("保存失败：{e}"))
+                    }
+                }
+            }
+            Err(e) => {
+                let mut report = LoadReport::default();
+                *book = Book::from_doc(snapshot, sealer, &mut report);
+                FormSaveOutcome::Failed(format!("保存失败：{e}"))
+            }
+        }
     }
 
     /// True while the top input holds a secret being typed (renderer masks it,
@@ -182,9 +351,9 @@ impl FormState {
                     emoji: "🏷️",
                     label: "类型".into(),
                     value: if self.is_secret {
-                        "敏感 · DPAPI 密文，回车自动加密保存".into()
+                        "敏感 · DPAPI 密文，提交即加密保存".into()
                     } else {
-                        "普通 · 明文，输入即自动保存".into()
+                        "普通 · 明文，提交即保存".into()
                     },
                 });
                 let val = if self.is_secret {
@@ -283,7 +452,7 @@ impl FormState {
             field: FormField::Close,
             emoji: "↩️",
             label: "关闭".into(),
-            value: "更改已自动保存（Esc）".into(),
+            value: "已提交更改自动保存（Esc）".into(),
         });
         rows
     }
@@ -326,12 +495,14 @@ impl FormState {
 impl Drop for FormState {
     fn drop(&mut self) {
         self.clear_value_input();
+        self.clear_edit_draft();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xon_core::snippets::storage::{JsonSnippetStorage, StoredDoc};
 
     #[test]
     fn new_form_toggles_kind_and_never_renders_secret_input() {
@@ -402,7 +573,7 @@ mod tests {
             let rows = f.rows();
             let last = rows.last().unwrap();
             assert_eq!(last.field, FormField::Close);
-            assert!(last.value.contains("已自动保存"));
+            assert!(last.value.contains("自动保存"));
             assert_eq!(rows.iter().filter(|r| r.field == FormField::Close).count(), 1);
         }
     }
@@ -418,5 +589,207 @@ mod tests {
         assert!(f.policy.lower && f.policy.digits && !f.policy.upper && !f.policy.symbols);
         f.apply_field_text(FormField::Classes, "??".into());
         assert!(f.policy.lower && f.policy.digits);
+    }
+
+    struct XorSealer;
+    impl SecretSealer for XorSealer {
+        fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+            Ok(plaintext.iter().map(|b| b ^ 0x5a).collect())
+        }
+        fn unseal(&self, ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+            Ok(ciphertext.iter().map(|b| b ^ 0x5a).collect())
+        }
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("xon-snipform-{tag}-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn empty_book(sealer: &XorSealer) -> Book {
+        Book::from_doc(StoredDoc::default(), sealer, &mut LoadReport::default())
+    }
+
+    #[test]
+    fn field_commit_persists_normal_edit_and_new_leaf() {
+        let dir = temp_dir("commit");
+        let storage = JsonSnippetStorage::new(&dir);
+        let sealer = XorSealer;
+        let mut rng = || [7u8; 32];
+        let mut book = empty_book(&sealer);
+        book.create_normal_leaf(&["账号".into()], "old").unwrap();
+        book.save(&storage).unwrap();
+
+        // EditLeaf normal: committing the field (apply_field_text + save) writes.
+        let mut f = FormState::edit_leaf(vec!["账号".into()], "账号", false, Some("old"), false, PasswordPolicy::default());
+        f.apply_field_text(FormField::Value, "new".into());
+        let out = f.save(&mut book, &sealer, 10, &storage, &mut rng, Some(FormField::Value));
+        assert!(matches!(out, FormSaveOutcome::Saved { mode_changed: false, clear_secret_input: false, .. }));
+        let (loaded, _) = Book::load(&storage, &sealer);
+        assert_eq!(loaded.normal_value(&["账号".into()]), Some("new"));
+
+        // Re-committing unchanged text is a no-op.
+        let same = FormState::edit_leaf(vec!["账号".into()], "账号", false, Some("new"), false, PasswordPolicy::default());
+        assert_eq!(same.save(&mut book, &sealer, 11, &storage, &mut rng, Some(FormField::Value)), FormSaveOutcome::Noop);
+
+        // New normal leaf: key + value valid -> written, mode switches to EditLeaf.
+        let mut nf = FormState::new(vec![]);
+        nf.apply_field_text(FormField::Key, "站点".into());
+        nf.apply_field_text(FormField::Value, "https://example.com".into());
+        let out = nf.save(&mut book, &sealer, 20, &storage, &mut rng, Some(FormField::Value));
+        match out {
+            FormSaveOutcome::Saved { mode_changed: true, next_mode: Some(FormMode::EditLeaf { path }), clear_secret_input: false } => {
+                assert_eq!(path, vec!["站点".to_string()]);
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        let (loaded, _) = Book::load(&storage, &sealer);
+        assert_eq!(loaded.normal_value(&["站点".into()]), Some("https://example.com"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_new_does_not_write_and_reports_reason() {
+        let dir = temp_dir("invalid");
+        let storage = JsonSnippetStorage::new(&dir);
+        let sealer = XorSealer;
+        let mut rng = || [9u8; 32];
+        let mut book = empty_book(&sealer);
+        book.create_normal_leaf(&["账号".into()], "zhangsan").unwrap();
+        book.save(&storage).unwrap();
+        let before = std::fs::read(storage.path()).unwrap();
+
+        // Empty key on key commit.
+        let mut f = FormState::new(vec![]);
+        f.apply_field_text(FormField::Value, "v".into());
+        assert_eq!(
+            f.save(&mut book, &sealer, 1, &storage, &mut rng, Some(FormField::Key)),
+            FormSaveOutcome::Invalid("键名不能为空".into())
+        );
+        // Reserved `$` key.
+        let mut f = FormState::new(vec![]);
+        f.apply_field_text(FormField::Key, "$bad".into());
+        f.apply_field_text(FormField::Value, "v".into());
+        match f.save(&mut book, &sealer, 1, &storage, &mut rng, Some(FormField::Key)) {
+            FormSaveOutcome::Invalid(msg) => assert!(msg.contains("键名不合法"), "{msg}"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        // Duplicate sibling key.
+        let mut f = FormState::new(vec![]);
+        f.apply_field_text(FormField::Key, "账号".into());
+        f.apply_field_text(FormField::Value, "v".into());
+        assert_eq!(
+            f.save(&mut book, &sealer, 1, &storage, &mut rng, Some(FormField::Key)),
+            FormSaveOutcome::Invalid("同层已存在同名键".into())
+        );
+        // Normal leaf: key committed but value still empty.
+        let mut f = FormState::new(vec![]);
+        f.apply_field_text(FormField::Key, "新键".into());
+        assert_eq!(
+            f.save(&mut book, &sealer, 1, &storage, &mut rng, Some(FormField::Key)),
+            FormSaveOutcome::Invalid("请继续输入值".into())
+        );
+        assert_eq!(
+            f.save(&mut book, &sealer, 1, &storage, &mut rng, Some(FormField::Value)),
+            FormSaveOutcome::Invalid("值不能为空".into())
+        );
+        // Secret leaf with no value: key commit and value commit both refuse.
+        let mut f = FormState::new(vec![]);
+        f.toggle_kind();
+        f.apply_field_text(FormField::Key, "密码".into());
+        assert_eq!(
+            f.save(&mut book, &sealer, 1, &storage, &mut rng, Some(FormField::Key)),
+            FormSaveOutcome::Invalid("请继续输入敏感值（必填）".into())
+        );
+        assert_eq!(
+            f.save(&mut book, &sealer, 1, &storage, &mut rng, Some(FormField::Value)),
+            FormSaveOutcome::Invalid("敏感值不能为空".into())
+        );
+        // Every refused attempt left the file content untouched (no write, no .bak).
+        assert_eq!(std::fs::read(storage.path()).unwrap(), before);
+
+        // Secret leaf with a valid value writes ciphertext (no plaintext on disk).
+        f.apply_field_text(FormField::Value, "Sup3rSecret!".into());
+        let out = f.save(&mut book, &sealer, 2, &storage, &mut rng, Some(FormField::Value));
+        assert!(matches!(out, FormSaveOutcome::Saved { mode_changed: true, clear_secret_input: true, .. }));
+        let raw = std::fs::read_to_string(storage.path()).unwrap();
+        assert!(!raw.contains("Sup3rSecret!"));
+        assert!(book.secret_at(&["密码".into()]).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_replaced_only_after_field_commit() {
+        let dir = temp_dir("secret");
+        let storage = JsonSnippetStorage::new(&dir);
+        let sealer = XorSealer;
+        let mut rng = || [5u8; 32];
+        let mut book = empty_book(&sealer);
+        book.create_secret_leaf(&["密码".into()], &PlainSecret::from_str("oldpass"), &sealer, 1, &mut rng).unwrap();
+        book.save(&storage).unwrap();
+        let before = book.secret_at(&["密码".into()]).unwrap().secret_enc.clone();
+
+        // While typing (not committed) value_input stays empty: hide/flush is a Noop
+        // and the stored ciphertext is unchanged.
+        let mut f = FormState::edit_leaf(vec!["密码".into()], "密码", true, None, false, PasswordPolicy::default());
+        f.editing = true;
+        f.editing_field = Some(FormField::Value);
+        assert_eq!(f.save(&mut book, &sealer, 2, &storage, &mut rng, None), FormSaveOutcome::Noop);
+        assert_eq!(book.secret_at(&["密码".into()]).unwrap().secret_enc, before);
+
+        // Esc cancel discards the draft without touching value_input either.
+        f.editing = false;
+        f.editing_field = None;
+        f.clear_edit_draft();
+        assert_eq!(f.save(&mut book, &sealer, 2, &storage, &mut rng, None), FormSaveOutcome::Noop);
+        assert_eq!(book.secret_at(&["密码".into()]).unwrap().secret_enc, before);
+
+        // Field commit applies the text, then save encrypts and replaces once.
+        f.apply_field_text(FormField::Value, "newpass".into());
+        let out = f.save(&mut book, &sealer, 3, &storage, &mut rng, Some(FormField::Value));
+        assert!(matches!(out, FormSaveOutcome::Saved { clear_secret_input: true, .. }));
+        let after = book.secret_at(&["密码".into()]).unwrap().secret_enc.clone();
+        assert_ne!(after, before);
+        let raw = std::fs::read_to_string(storage.path()).unwrap();
+        assert!(!raw.contains("newpass") && !raw.contains("oldpass"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_failure_rolls_back_and_retry_after_fixing_storage_succeeds() {
+        let dir = temp_dir("fail");
+        let good = JsonSnippetStorage::new(&dir);
+        let sealer = XorSealer;
+        let mut rng = || [3u8; 32];
+        let mut book = empty_book(&sealer);
+        book.create_normal_leaf(&["账号".into()], "old").unwrap();
+        book.save(&good).unwrap();
+        let before = std::fs::read(good.path()).unwrap();
+
+        // Block the atomic temp path with a directory so the write fails.
+        let blocker = good.path().with_extension("json.tmp");
+        std::fs::create_dir_all(&blocker).unwrap();
+        let mut f = FormState::edit_leaf(vec!["账号".into()], "账号", false, Some("old"), false, PasswordPolicy::default());
+        f.apply_field_text(FormField::Value, "new".into());
+        match f.save(&mut book, &sealer, 10, &good, &mut rng, Some(FormField::Value)) {
+            FormSaveOutcome::Failed(msg) => assert!(msg.starts_with("保存失败："), "{msg}"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        // Book rolled back: in-memory value is old again, disk unchanged.
+        assert_eq!(book.normal_value(&["账号".into()]), Some("old"));
+        assert_eq!(std::fs::read(good.path()).unwrap(), before);
+        // Form keeps the committed text after failure so the retry can succeed.
+        assert_eq!(f.value_input, "new");
+        std::fs::remove_dir_all(&blocker).unwrap();
+        let retry = f.save(&mut book, &sealer, 11, &good, &mut rng, Some(FormField::Value));
+        assert!(matches!(retry, FormSaveOutcome::Saved { .. }));
+        let (loaded, _) = Book::load(&good, &sealer);
+        assert_eq!(loaded.normal_value(&["账号".into()]), Some("new"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

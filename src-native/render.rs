@@ -784,7 +784,8 @@ impl Renderer {
         let mut groups: Vec<Vec<(&str, bool)>> = Vec::new();
         if f.form_mode {
             if f.form_editing {
-                groups.push(vec![("↵ / Esc", true), (" 完成编辑", false)]);
+                groups.push(vec![("↵", true), (" 提交", false)]);
+                groups.push(vec![("Esc", true), (" 取消", false)]);
             } else {
                 groups.push(vec![("↑↓", true), (" 选择", false)]);
                 groups.push(vec![("↵", true), (" 编辑/执行", false)]);

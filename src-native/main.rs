@@ -61,7 +61,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
     MOD_SHIFT, MOD_WIN, RegisterHotKey, UnregisterHotKey, VK_0, VK_9, VK_A, VK_BACK, VK_C, VK_CONTROL,
     VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_MENU, VK_NUMPAD0,
-    VK_N, VK_NUMPAD9, VK_Q, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_SPACE, VK_UP, VK_V, VK_X,
+    VK_N, VK_NUMPAD9, VK_Q, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP, VK_V, VK_X,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateCaret, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
@@ -86,12 +86,12 @@ use xon_core::slash::CommandAction;
 use xon_core::snippets::breadcrumb;
 use xon_core::snippets::generator::zeroize_string;
 use xon_core::snippets::import::ImportValue;
-use xon_core::snippets::model::{is_allowed_address, validate_key, Node, NodeKind, MAX_DEPTH};
+use xon_core::snippets::model::{is_allowed_address, Node, NodeKind, MAX_DEPTH};
 use xon_core::snippets::search::SnippetFilter;
-use xon_core::snippets::session::{resolve_restore, RestoreState};
+use xon_core::snippets::session::{resolve_restore, RestoreState, RESTORE_TTL_MS};
 use xon_core::snippets::{Book, JsonSnippetStorage, PlainSecret};
 use xon_core::view::{derive_view, SnippetContext, SnippetRef, ViewAction as RowAction, ViewParams, ViewState};
-use snipform::{FormField, FormMode, FormState};
+use snipform::{FormField, FormMode, FormSaveOutcome, FormState};
 use render::Renderer;
 use tray::{MenuItem, Tray};
 
@@ -110,6 +110,8 @@ const WM_TEST_IME_PROFILE: u32 = WM_APP + 77;
 const WM_TEST_MATERIAL_FALLBACK: u32 = WM_APP + 78;
 const WM_TEST_FORM_NEW: u32 = WM_APP + 79;
 const WM_TEST_FORM_EDIT_SELECTED: u32 = WM_APP + 80;
+const WM_TEST_TRAY_MENU: u32 = WM_APP + 81;
+const WM_TEST_RESTORE_SELECTED: u32 = WM_APP + 82;
 
 const REMOVE_PORTABLE_BASE: usize = 2000;
 const MAX_ICON_TRIES: u32 = 3;
@@ -118,8 +120,6 @@ const TIMER_SHOW: usize = 11;
 const TIMER_SEL: usize = 12;
 const TIMER_ICON: usize = 13;
 const TIMER_CLIP_CLEAR: usize = 14;
-const TIMER_FORM_SAVE: usize = 15;
-const FORM_AUTOSAVE_MS: u32 = 350;
 const DEFAULT_CLIP_CLEAR_MS: u32 = 30_000;
 const ICON_ANIM_MS: f32 = 120.0;
 const SHOW_ANIM_MS: f32 = 100.0;
@@ -806,7 +806,7 @@ impl App {
         let count = display_rows.len();
         let note = status
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "更改已自动保存".to_string());
+            .unwrap_or_else(|| "已提交的更改自动保存".to_string());
         rows.push(xon_core::view::ViewRow {
             idx: 0,
             name: note,
@@ -872,44 +872,19 @@ impl App {
         }
     }
 
-    /// Sync committed top-input text into the active form field. The IME
-    /// composition string is excluded so half-composed pinyin is never stored.
-    fn sync_form_edit_text(&mut self) {
-        if !self.form.as_ref().is_some_and(|f| f.editing) {
-            return;
-        }
-        let Some(field) = self.form.as_ref().and_then(|f| f.editing_field) else { return };
-        let text = self.edit.text_string();
-        if let Some(f) = self.form.as_mut() {
-            f.apply_field_text(field, text);
-        }
-    }
-
-    fn schedule_form_autosave(&self, hwnd: HWND) {
-        unsafe {
-            let _ = KillTimer(Some(hwnd), TIMER_FORM_SAVE);
-            SetTimer(Some(hwnd), TIMER_FORM_SAVE, FORM_AUTOSAVE_MS, None);
-        }
-    }
-
-    fn cancel_form_autosave(&self, hwnd: HWND) {
-        unsafe {
-            let _ = KillTimer(Some(hwnd), TIMER_FORM_SAVE);
-        }
-    }
-
-    /// Put the form's draft text back into the top input after the window was
-    /// hidden and shown again while a field edit was still active.
+    /// Put the uncommitted field draft back into the top input after the window
+    /// was hidden and shown again while a field edit was still active. Drafts
+    /// live only in memory and are never written until committed with Enter.
     fn restore_form_edit_buffer(&mut self) {
         let Some(f) = self.form.as_ref() else { return };
         if !f.editing {
             return;
         }
         let Some(field) = f.editing_field else { return };
-        let text = if f.is_secret && field == FormField::Value {
-            f.value_input.clone()
-        } else {
-            f.field_text(field)
+        let text = match &f.edit_draft {
+            Some(d) => d.clone(),
+            None if f.is_secret && field == FormField::Value => f.value_input.clone(),
+            None => f.field_text(field),
         };
         self.edit.reset();
         if !text.is_empty() {
@@ -917,202 +892,76 @@ impl App {
         }
     }
 
-    /// Persist the current form state. `finishing` means the field edit ended,
-    /// the form is being closed, or the process is quitting: secret drafts are
-    /// committed and cleared on success. Debounced calls pass false so a
-    /// partially typed secret never overwrites the stored value mid-keystroke.
-    /// Returns (changed, mode_changed).
-    fn form_autosave(&mut self, _hwnd: HWND, finishing: bool) -> (bool, bool) {
-        if self.form.is_none() || self.snippet_book.is_none() {
-            return (false, false);
-        }
-        let (mode, key, is_secret, policy, secret_editing, editing_key, editing_policy, value_input, form_editing) = {
-            let Some(f) = self.form.as_ref() else { return (false, false) };
-            let secret_editing = f.is_secret && f.editing && f.editing_field == Some(FormField::Value);
-            let editing_key = f.editing && f.editing_field == Some(FormField::Key);
-            let editing_policy = f.editing && matches!(f.editing_field, Some(FormField::Length) | Some(FormField::Classes));
-            (
-                f.mode.clone(),
-                f.key.trim().to_string(),
-                f.is_secret,
-                f.policy.normalized(),
-                secret_editing,
-                editing_key,
-                editing_policy,
-                f.value_input.clone(),
-                f.editing,
-            )
+    /// Persist committed form state at a save point. Field typing stays in the
+    /// edit buffer; `hint` carries the field that was just committed so
+    /// validation reasons are reported in-form.
+    fn form_autosave(&mut self, _hwnd: HWND, hint: Option<FormField>) -> FormSaveOutcome {
+        let Some(mode_name) = self.form.as_ref().map(|f| match &f.mode {
+            FormMode::New { .. } => "new",
+            FormMode::Rename { .. } => "rename",
+            FormMode::EditLeaf { .. } => "edit",
+        }) else {
+            return FormSaveOutcome::Noop;
         };
-        if secret_editing && !finishing {
-            return (false, false);
-        }
-        if editing_policy && !finishing {
-            return (false, false);
-        }
         let dir = self.dir.clone();
-        let sealer = dpapi::DpapiSealer;
-        let now = xon_core::usage::now_ms();
-        let mut changed = false;
-        let mut mode_changed = false;
-        let mut new_mode: Option<FormMode> = None;
-        let mut clear_secret_input = false;
-        let mut err_msg: Option<String> = None;
-        {
-            let Some(book) = self.snippet_book.as_mut() else { return (false, false) };
-            let res: Result<(), String> = (|| {
-                match &mode {
-                    FormMode::New { parent } => {
-                        if editing_key || key.is_empty() {
-                            return Ok(());
-                        }
-                        if let Err(e) = validate_key(&key) {
-                            if finishing {
-                                err_msg = Some(format!("键名不合法：{e}"));
-                            }
-                            return Ok(());
-                        }
-                        let mut path = parent.clone();
-                        path.push(key.clone());
-                        if book.branch_at(parent).is_none() {
-                            if finishing {
-                                err_msg = Some("父分支不存在".to_string());
-                            }
-                            return Ok(());
-                        }
-                        if parent.len() + 1 > MAX_DEPTH {
-                            err_msg = Some(format!("超过最大深度 {MAX_DEPTH} 层"));
-                            return Ok(());
-                        }
-                        if is_secret {
-                            if value_input.is_empty() {
-                                return Ok(());
-                            }
-                            if secret_editing && !finishing {
-                                return Ok(());
-                            }
-                            let mut tmp = value_input.clone();
-                            let sec = PlainSecret::from_str(&tmp);
-                            zeroize_string(&mut tmp);
-                            Self::ensure_snippet_key(book)?;
-                            let mut dummy = || [0u8; 32];
-                            book.create_secret_leaf(&path, &sec, &sealer, now, &mut dummy)?;
-                            book.set_secret_policy(&path, &policy)?;
-                            clear_secret_input = true;
-                        } else {
-                            if value_input.is_empty() && form_editing {
-                                return Ok(());
-                            }
-                            book.create_normal_leaf(&path, &value_input)?;
-                        }
-                        new_mode = Some(FormMode::EditLeaf { path });
-                        mode_changed = true;
-                        changed = true;
-                        Ok::<(), String>(())
-                    }
-                    FormMode::Rename { parent, old_key } => {
-                        if key == *old_key {
-                            return Ok(());
-                        }
-                        if let Err(e) = validate_key(&key) {
-                            if finishing {
-                                err_msg = Some(format!("键名不合法：{e}"));
-                            }
-                            return Ok(());
-                        }
-                        match book.rename_child(parent, old_key, &key) {
-                            Ok(()) => {
-                                new_mode = Some(FormMode::Rename { parent: parent.clone(), old_key: key.clone() });
-                                mode_changed = true;
-                                changed = true;
-                                Ok(())
-                            }
-                            Err(e) => {
-                                if finishing {
-                                    err_msg = Some(format!("重命名失败：{e}"));
-                                }
-                                Ok(())
-                            }
-                        }
-                    }
-                    FormMode::EditLeaf { path } => {
-                        match book.node_at(path).map(|n| n.kind()) {
-                            Some(NodeKind::Normal) => {
-                                let cur = book.normal_value(path).unwrap_or("").to_string();
-                                if cur != value_input {
-                                    book.set_normal_value(path, &value_input)?;
-                                    changed = true;
-                                }
-                            }
-                            Some(NodeKind::Secret) => {
-                                if book.secret_at(path).map(|s| s.policy.clone()) != Some(policy.clone()) {
-                                    book.set_secret_policy(path, &policy)?;
-                                    changed = true;
-                                }
-                                if !value_input.is_empty() && (finishing || !secret_editing) {
-                                    let mut tmp = value_input.clone();
-                                    let sec = PlainSecret::from_str(&tmp);
-                                    zeroize_string(&mut tmp);
-                                    Self::ensure_snippet_key(book)?;
-                                    let mut dummy = || [0u8; 32];
-                                    book.replace_secret(path, &sec, &sealer, now, &mut dummy)?;
-                                    clear_secret_input = true;
-                                    changed = true;
-                                }
-                            }
-                            _ => return Err("目标不是叶节点".to_string()),
-                        }
-                        Ok(())
-                    }
-                }?;
-                if changed {
-                    book.save(&JsonSnippetStorage::new(&dir))?;
+        let outcome = {
+            let Some(form) = self.form.as_ref() else { return FormSaveOutcome::Noop };
+            let Some(book) = self.snippet_book.as_mut() else { return FormSaveOutcome::Noop };
+            let key_err = if book.has_history_key() { None } else { Self::ensure_snippet_key(book).err() };
+            match key_err {
+                Some(e) => FormSaveOutcome::Failed(format!("保存失败：{e}")),
+                None => {
+                    let storage = JsonSnippetStorage::new(&dir);
+                    let sealer = dpapi::DpapiSealer;
+                    let now = xon_core::usage::now_ms();
+                    let mut dummy = || [0u8; 32];
+                    form.save(book, &sealer, now, &storage, &mut dummy, hint)
                 }
-                Ok(())
-            })();
-            if let Err(e) = res {
-                err_msg = Some(format!("保存失败：{e}"));
             }
-        }
-        if let Some(msg) = err_msg {
-            let mode_name = match &mode {
-                FormMode::New { .. } => "new",
-                FormMode::Rename { .. } => "rename",
-                FormMode::EditLeaf { .. } => "edit",
-            };
-            if finishing || changed {
+        };
+        match &outcome {
+            FormSaveOutcome::Saved { mode_changed, next_mode, clear_secret_input } => {
+                let trace_mode = if *mode_changed { "new" } else { mode_name };
+                if let Some(f) = self.form.as_mut() {
+                    if let Some(m) = next_mode {
+                        f.mode = m.clone();
+                        f.active = 0;
+                    }
+                    if *clear_secret_input {
+                        f.clear_value_input();
+                        f.has_pending = false;
+                    }
+                    f.status = None;
+                }
+                self.trace("snippet_save", &format!("ok=1 auto=1 mode={trace_mode}"));
+            }
+            FormSaveOutcome::Invalid(msg) => {
+                self.trace("snippet_form_invalid", &format!("mode={mode_name} msg={}", msg.replace('"', "'")));
+                self.set_form_status(msg);
+            }
+            FormSaveOutcome::Failed(msg) => {
                 self.trace("snippet_save", &format!("ok=0 auto=1 mode={mode_name} err={}", msg.replace('"', "'")));
+                self.set_form_status(msg);
             }
-            if let Some(f) = self.form.as_mut() {
-                f.status = Some(msg);
-            }
-            return (false, false);
+            FormSaveOutcome::Noop => {}
         }
-        if changed {
-            if let Some(f) = self.form.as_mut() {
-                if let Some(m) = new_mode {
-                    f.mode = m;
-                    f.active = 0;
-                }
-                if clear_secret_input {
-                    f.clear_value_input();
-                    f.has_pending = false;
-                }
-                f.status = None;
-            }
-            let mode_name = if mode_changed { "new" } else { match &mode { FormMode::Rename { .. } => "rename", _ => "edit" } };
-            self.trace("snippet_save", &format!("ok=1 auto=1 mode={mode_name}"));
-        }
-        (changed, mode_changed)
+        outcome
     }
 
     /// Flush and drop a currently open form before opening another one.
-    fn flush_open_form(&mut self, hwnd: HWND) {
-        if self.form.is_some() {
-            self.sync_form_edit_text();
-            let _ = self.form_autosave(hwnd, true);
-            self.cancel_form_autosave(hwnd);
-            self.form = None;
+    /// Returns false when the flush could not be written; the form then stays
+    /// open with its error message so the user can retry.
+    fn flush_open_form(&mut self, hwnd: HWND) -> bool {
+        if self.form.is_none() {
+            return true;
         }
+        let outcome = self.form_autosave(hwnd, None);
+        if matches!(outcome, FormSaveOutcome::Failed(_)) {
+            self.refresh_form_view(hwnd);
+            return false;
+        }
+        self.form = None;
+        true
     }
 
     fn open_form_edit_leaf(&mut self, hwnd: HWND, path: &[String]) {
@@ -1120,7 +969,9 @@ impl App {
             self.notify_user("xon", "片段库未启用");
             return;
         }
-        self.flush_open_form(hwnd);
+        if !self.flush_open_form(hwnd) {
+            return;
+        }
         let info = {
             let Some(book) = self.snippet_book.as_ref() else { return };
             let Some(node) = book.node_at(path) else {
@@ -1150,7 +1001,9 @@ impl App {
             self.notify_user("xon", "片段库未启用");
             return;
         }
-        self.flush_open_form(hwnd);
+        if !self.flush_open_form(hwnd) {
+            return;
+        }
         if self.snippet_book.as_ref().and_then(|b| b.branch_at(&parent)).is_none() {
             self.notify_user("xon", "当前分支不存在");
             return;
@@ -1171,7 +1024,9 @@ impl App {
             self.notify_user("xon", "片段库未启用");
             return;
         }
-        self.flush_open_form(hwnd);
+        if !self.flush_open_form(hwnd) {
+            return;
+        }
         if self.snippet_book.as_ref().and_then(|b| b.branch_at(&parent)).is_none() {
             self.notify_user("xon", "父分支不存在");
             return;
@@ -1187,12 +1042,23 @@ impl App {
         if self.form.is_none() {
             return;
         }
-        self.sync_form_edit_text();
-        self.form_autosave(hwnd, true);
-        self.cancel_form_autosave(hwnd);
+        // A close request discards any uncommitted field draft.
+        if let Some(f) = self.form.as_mut() {
+            f.editing = false;
+            f.editing_field = None;
+            f.clear_edit_draft();
+        }
+        self.edit.reset();
+        let outcome = self.form_autosave(hwnd, None);
+        if matches!(outcome, FormSaveOutcome::Failed(_)) {
+            // Keep the form (and the user's committed inputs) open so the write
+            // can be retried; the failure message is already in the status row.
+            self.trace("snippet_form_close", "blocked=1");
+            self.refresh_form_view(hwnd);
+            return;
+        }
         self.form = None;
         let q = std::mem::take(&mut self.form_return_query);
-        self.edit.reset();
         self.selected = 0;
         self.browsing = false;
         if !q.is_empty() {
@@ -1207,9 +1073,10 @@ impl App {
             let Some(form) = self.form.as_mut() else { return };
             form.editing = true;
             form.editing_field = Some(field);
+            form.clear_edit_draft();
             let secret_field = form.is_secret && field == FormField::Value;
-            // A secret draft preserved across a hide resumes from memory;
-            // otherwise secret fields always start empty.
+            // A secret draft kept from a failed write resumes from memory;
+            // otherwise secret fields always start empty (old plaintext is never prefilled).
             let text = if secret_field { form.value_input.clone() } else { form.field_text(field) };
             (text, secret_field)
         };
@@ -1226,8 +1093,6 @@ impl App {
     }
 
     fn form_edit_changed(&mut self, hwnd: HWND) {
-        self.sync_form_edit_text();
-        self.schedule_form_autosave(hwnd);
         self.draw(hwnd);
     }
 
@@ -1239,20 +1104,39 @@ impl App {
             f.apply_field_text(field, text);
             f.editing = false;
             f.editing_field = None;
+            f.clear_edit_draft();
         }
-        self.cancel_form_autosave(hwnd);
-        self.form_autosave(hwnd, true);
+        let _ = self.form_autosave(hwnd, Some(field));
         self.trace("snippet_form_commit", &format!("field={field:?}"));
+        self.refresh_form_view(hwnd);
+    }
+
+    /// Esc while editing cancels that field: the uncommitted draft is dropped
+    /// without touching the stored value (secret ciphertext stays as it was).
+    fn cancel_form_edit(&mut self, hwnd: HWND) {
+        let field = self.form.as_ref().and_then(|f| f.editing_field);
+        self.edit.reset();
+        if let Some(f) = self.form.as_mut() {
+            f.editing = false;
+            f.editing_field = None;
+            f.clear_edit_draft();
+        }
+        self.trace(
+            "snippet_form_cancel",
+            &format!("field={}", field.map(|f| format!("{f:?}")).unwrap_or_else(|| "-".to_string())),
+        );
         self.refresh_form_view(hwnd);
     }
 
     unsafe fn handle_form_key(&mut self, hwnd: HWND, vk: u32, ctrl: bool, shift: bool) -> LRESULT {
         let editing = self.form.as_ref().is_some_and(|f| f.editing);
         if editing {
-            if vk == VK_RETURN.0 as u32 || vk == VK_ESCAPE.0 as u32 {
-                // Obsidian-style live editing: Esc ends the field edit and
-                // keeps what was typed (already auto-saved on commit).
+            if vk == VK_RETURN.0 as u32 {
                 self.commit_form_edit(hwnd);
+                return LRESULT(0);
+            }
+            if vk == VK_ESCAPE.0 as u32 {
+                self.cancel_form_edit(hwnd);
                 return LRESULT(0);
             }
             if ctrl {
@@ -1288,16 +1172,6 @@ impl App {
                 x if x == VK_END.0 as u32 => { self.edit.move_end(shift); self.draw(hwnd); }
                 _ => {}
             }
-            return LRESULT(0);
-        }
-        if ctrl && vk == VK_S.0 as u32 {
-            self.sync_form_edit_text();
-            let secret_editing = self
-                .form
-                .as_ref()
-                .is_some_and(|f| f.is_secret && f.editing && f.editing_field == Some(FormField::Value));
-            let _ = self.form_autosave(hwnd, !secret_editing);
-            self.refresh_form_view(hwnd);
             return LRESULT(0);
         }
         match vk {
@@ -1337,6 +1211,9 @@ impl App {
                 if let Some(f) = self.form.as_mut() {
                     f.toggle_kind();
                 }
+                // Type toggle is a save point: valid New inputs create the leaf,
+                // incomplete ones stay silent (toggle already cleared the value).
+                let _ = self.form_autosave(hwnd, None);
                 self.refresh_form_view(hwnd);
             }
             FormField::Exclude => {
@@ -1344,7 +1221,7 @@ impl App {
                     f.policy.exclude_ambiguous = !f.policy.exclude_ambiguous;
                     f.status = None;
                 }
-                let _ = self.form_autosave(hwnd, false);
+                let _ = self.form_autosave(hwnd, None);
                 self.refresh_form_view(hwnd);
             }
             FormField::Generate => self.generate_pending(hwnd),
@@ -1373,10 +1250,14 @@ impl App {
         }
         let needs_save = !matches!(&f.mode, FormMode::EditLeaf { .. });
         if needs_save {
-            let _ = self.form_autosave(hwnd, true);
+            let outcome = self.form_autosave(hwnd, None);
+            if matches!(outcome, FormSaveOutcome::Failed(_)) {
+                self.refresh_form_view(hwnd);
+                return;
+            }
             if !matches!(self.form.as_ref().map(|f| &f.mode), Some(FormMode::EditLeaf { .. })) {
                 if self.form.as_ref().is_some_and(|f| f.status.is_none()) {
-                    self.set_form_status("请先输入敏感值并回车，再生成新密码");
+                    self.set_form_status("请先输入键名与敏感值并回车创建，再生成新密码");
                 }
                 self.refresh_form_view(hwnd);
                 return;
@@ -1727,11 +1608,18 @@ impl App {
             _ => self.theme_module.is_option_current(a),
         };
         let has_icon = |p: &str| self.icon_pixels.contains_key(p);
+        let now_ms = xon_core::usage::now_ms();
+        let root_restore = self.snip_path.is_empty()
+            && self.snip_restore.as_ref().is_some_and(|st| {
+                let age = now_ms.saturating_sub(st.at_ms);
+                (0..=RESTORE_TTL_MS).contains(&age)
+            });
         let snippet_ctx = self.snippet_book.as_ref().map(|b| SnippetContext {
             book: b,
             path: &self.snip_path,
             filter: self.snip_filter,
-            now_ms: xon_core::usage::now_ms(),
+            now_ms,
+            root_restore,
         });
         derive_view(&ViewParams {
             query: raw,
@@ -1881,18 +1769,6 @@ impl App {
             if let Some(seq) = self.clip_seq.take() {
                 let cleared = clipboard::clear_if_sequence_matches(hwnd, seq);
                 self.trace("snippet_clip_clear", &format!("cleared={}", cleared as u8));
-            }
-        } else if id == TIMER_FORM_SAVE {
-            unsafe { let _ = KillTimer(Some(hwnd), TIMER_FORM_SAVE); }
-            self.sync_form_edit_text();
-            let (changed, mode_changed) = self.form_autosave(hwnd, false);
-            if changed || mode_changed {
-                let editing = self.form.as_ref().is_some_and(|f| f.editing);
-                if editing && !mode_changed {
-                    self.draw(hwnd);
-                } else if self.form.is_some() {
-                    self.refresh_form_view(hwnd);
-                }
             }
         }
     }
@@ -2325,6 +2201,13 @@ impl App {
         let _ = tray::open_path(&p.to_string_lossy());
     }
 
+    /// Open the user data folder (`%APPDATA%\com.xon.launcher\`): settings,
+    /// snippets and their backups live here.
+    fn open_user_folder(&self) {
+        let _ = std::fs::create_dir_all(&self.dir);
+        let _ = tray::open_path(&self.dir.to_string_lossy());
+    }
+
     fn resize_window(&self, hwnd: HWND) {
         let (pw, ph) = layout::window_px(self.dpi, self.logical_h);
         unsafe {
@@ -2394,10 +2277,8 @@ impl App {
 
     fn after_edit(&mut self, hwnd: HWND, query_changed: bool, event: &str) {
         if self.form.is_some() {
-            if self.form.as_ref().is_some_and(|f| f.editing) {
-                self.sync_form_edit_text();
-                self.schedule_form_autosave(hwnd);
-            }
+            // Field typing stays in the edit buffer; nothing is persisted until
+            // the field is committed with Enter.
             self.draw(hwnd);
             if self.form.as_ref().is_some_and(|f| f.editing) {
                 let pos = self.ime_anchor_dip();
@@ -2561,11 +2442,16 @@ impl App {
                 }
             }
             if self.form.is_some() {
-                // Flush what is safe to persist, keep the form and the active
-                // field edit in memory so a focus loss never discards input.
-                self.sync_form_edit_text();
-                let _ = self.form_autosave(hwnd, false);
-                self.cancel_form_autosave(hwnd);
+                // Flush committed changes, keep the form and any uncommitted
+                // field draft in memory so a focus loss / hide never discards input.
+                if self.form.as_ref().is_some_and(|f| f.editing) {
+                    let draft = self.edit.text_string();
+                    if let Some(f) = self.form.as_mut() {
+                        f.clear_edit_draft();
+                        f.edit_draft = Some(draft);
+                    }
+                }
+                let _ = self.form_autosave(hwnd, None);
                 self.trace("form_preserve", "hidden=1");
             } else {
                 self.form_return_query.clear();
@@ -2640,7 +2526,7 @@ impl App {
         }
     }
 
-    fn show_tray_menu(&mut self, hwnd: HWND) {
+    fn tray_menu(&self) -> (Vec<MenuItem>, Vec<String>) {
         let m = xon_core::portable::load_manifest(&self.dir);
         let mut items = vec![MenuItem::Item(tray::TID_ADD_PORTABLE, "添加便携应用…".to_string())];
         let mut remove_paths: Vec<String> = Vec::new();
@@ -2658,14 +2544,18 @@ impl App {
             items.push(MenuItem::Item(tray::TID_NEW_SNIPPET, "新建片段".to_string()));
             items.push(MenuItem::Item(tray::TID_IMPORT_SNIPPETS, "导入片段模板…".to_string()));
         }
-        items.push(MenuItem::Item(tray::TID_OPEN_CONFIG, "打开配置文件…".to_string()));
+        items.push(MenuItem::Item(tray::TID_OPEN_CONFIG, "打开用户文件夹".to_string()));
         items.push(MenuItem::Item(tray::TID_RESCAN, "重扫索引".to_string()));
         items.push(MenuItem::Item(tray::TID_CLEAR_USAGE, "清空使用记录".to_string()));
         items.push(MenuItem::Item(tray::TID_CLEAR_ICONS, "清除图标缓存".to_string()));
         items.push(MenuItem::Sep);
         items.push(MenuItem::Item(tray::TID_ABOUT, "关于 xon".to_string()));
         items.push(MenuItem::Item(tray::TID_QUIT, "退出".to_string()));
+        (items, remove_paths)
+    }
 
+    fn show_tray_menu(&mut self, hwnd: HWND) {
+        let (items, remove_paths) = self.tray_menu();
         let (x, y) = tray::cursor_pos_screen();
         let picked = tray::show_popup_menu(hwnd, &items, x, y, &mut self.modal_guard);
         match picked {
@@ -2684,7 +2574,7 @@ impl App {
                 self.show(hwnd);
                 self.import_snippets(hwnd);
             }
-            Some(tray::TID_OPEN_CONFIG) => self.open_config(),
+            Some(tray::TID_OPEN_CONFIG) => self.open_user_folder(),
             Some(tray::TID_RESCAN) => {
                 self.icon_tries.clear();
                 self.request_index_rebuild(hwnd);
@@ -3257,6 +3147,19 @@ unsafe fn handle_context_menu(hwnd: HWND, state: &mut App, lparam: LPARAM, from_
     }
 }
 
+fn collect_menu_labels(items: &[MenuItem], out: &mut Vec<String>) {
+    for it in items {
+        match it {
+            MenuItem::Item(_, label) => out.push(label.clone()),
+            MenuItem::Sub(label, sub) => {
+                out.push(label.clone());
+                collect_menu_labels(sub, out);
+            }
+            MenuItem::Sep => {}
+        }
+    }
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -3335,6 +3238,25 @@ unsafe extern "system" fn wnd_proc(
             if let Some(RowAction::Snippet(sref)) = state.selected_row_action() {
                 if sref.kind != NodeKind::Branch {
                     state.open_form_edit_leaf(hwnd, &sref.path);
+                }
+            }
+            LRESULT(0)
+        }
+        m if m == WM_TEST_TRAY_MENU && std::env::var_os("XON_TEST_HOOKS").is_some() => {
+            let (items, _) = state.tray_menu();
+            let mut labels = Vec::new();
+            collect_menu_labels(&items, &mut labels);
+            state.trace("tray_menu", &format!("items={}", labels.join("|")));
+            LRESULT(0)
+        }
+        m if m == WM_TEST_RESTORE_SELECTED && std::env::var_os("XON_TEST_HOOKS").is_some() => {
+            if let Some(RowAction::Snippet(sref)) = state.selected_row_action() {
+                if sref.kind != NodeKind::Branch && !sref.path.is_empty() {
+                    let parent = sref.path[..sref.path.len() - 1].to_vec();
+                    let key = sref.path.last().cloned().unwrap_or_default();
+                    state.snip_restore = Some(RestoreState::record(&parent, &key, xon_core::usage::now_ms()));
+                    state.trace("test_restore_selected", &format!("depth={}", parent.len()));
+                    state.hide(hwnd);
                 }
             }
             LRESULT(0)
@@ -3642,8 +3564,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DESTROY => {
             if state.form.is_some() {
-                state.sync_form_edit_text();
-                let _ = state.form_autosave(hwnd, true);
+                let _ = state.form_autosave(hwnd, None);
             }
             if state.hotkey_registered {
                 let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);

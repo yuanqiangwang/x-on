@@ -47,6 +47,10 @@ pub struct SnippetContext<'a> {
     /// Active browse filter (`/vault` carries VaultOnly into entered branches).
     pub filter: SnippetFilter,
     pub now_ms: i64,
+    /// True when a session restore is active and its remembered parent is the
+    /// root: the empty root start screen still lists the root's snippet entries
+    /// so the restored sibling selection stays visible.
+    pub root_restore: bool,
 }
 
 /// One row of the result list. The display text and the action it triggers are
@@ -326,7 +330,10 @@ pub fn derive_view(p: &ViewParams<'_>) -> ViewState {
             if !ctx.path.is_empty() && ctx.book.branch_at(ctx.path).is_some() {
                 return snippet_level_view(p, ctx, ctx.filter, p.query, false);
             }
-            if p.query.trim().is_empty() {
+            // Root level with empty input keeps the original empty launch screen;
+            // snippets appear only once the user types, uses /snip or /vault, or
+            // a session restore lands on the root (show its entries for restoring).
+            if p.query.trim().is_empty() && ctx.root_restore && !ctx.book.root.children.is_empty() {
                 return snippet_level_view(p, ctx, ctx.filter, "", false);
             }
         }
@@ -1111,25 +1118,64 @@ mod tests {
     }
 
     #[test]
-    fn empty_query_lists_root_level_and_branches_enterable() {
+    fn empty_root_hides_snippets_but_search_scopes_and_restore_show_them() {
         let m = matcher_with(vec![app("Chrome")]);
         let commands = build_commands();
         let book = book_with_sample();
         let path: Vec<String> = Vec::new();
-        let ctx = SnippetContext { book: &book, path: &path, filter: SnippetFilter::All, now_ms: 1000 };
+        let ctx = SnippetContext { book: &book, path: &path, filter: SnippetFilter::All, now_ms: 1000, root_restore: false };
+
+        // Empty root keeps the original empty start screen (no snippet roots).
         let state = derive_view(&params(&m, &commands, Some(&ctx), "", 0));
+        assert!(!state.show_list);
+        assert!(state.rows.is_empty());
+        assert_eq!(state.row_count, 0);
+        assert_eq!(state.target_height, 94.0);
+        let blank = derive_view(&params(&m, &commands, Some(&ctx), "   ", 0));
+        assert!(!blank.show_list);
+        assert!(blank.rows.is_empty());
+
+        // Typing a search term brings snippets back (merged with apps).
+        let state = derive_view(&params(&m, &commands, Some(&ctx), "hosp001", 0));
         assert!(state.show_list);
-        assert_eq!(state.row_count, 2);
+        assert_eq!(state.rows[0].name, "常州二院");
+        assert!(matches!(&state.rows[0].action, ViewAction::Snippet(s) if s.path == vec!["常州二院"]));
+        let state = derive_view(&params(&m, &commands, Some(&ctx), "chr", 0));
+        assert_eq!(state.row_count, 1);
+        assert_eq!(state.rows[0].name, "Chrome");
+
+        // /snip and /vault remain the explicit ways to list the root level.
+        let all = derive_view(&params(&m, &commands, Some(&ctx), "/snip", 0));
+        assert_eq!(all.row_count, 2);
         // Root branches sorted: 公司 (U+516C) before 常州二院 (U+5E38).
-        assert_eq!(state.rows[0].name, "公司");
-        assert_eq!(state.rows[0].avatar, Some(AvatarSpec::Emoji("📁".into())));
-        assert_eq!(state.rows[1].name, "常州二院");
-        assert!(state.footer.snippet_selected);
-        assert!(matches!(&state.rows[1].action, ViewAction::Snippet(s) if s.kind == NodeKind::Branch && s.path == vec!["常州二院"]));
+        assert_eq!(all.rows[0].name, "公司");
+        assert_eq!(all.rows[0].avatar, Some(AvatarSpec::Emoji("📁".into())));
+        assert_eq!(all.rows[1].name, "常州二院");
+        assert!(all.footer.snippet_selected);
+        assert!(matches!(&all.rows[1].action, ViewAction::Snippet(s) if s.kind == NodeKind::Branch && s.path == vec!["常州二院"]));
+        let vault = derive_view(&params(&m, &commands, Some(&ctx), "/vault", 0));
+        assert_eq!(vault.row_count, 1);
+        assert_eq!(vault.rows[0].name, "常州二院");
+
+        // Session restore on the root still lists the root entries.
+        let restore_ctx = SnippetContext { book: &book, path: &path, filter: SnippetFilter::All, now_ms: 1000, root_restore: true };
+        let restored = derive_view(&params(&m, &commands, Some(&restore_ctx), "", 0));
+        assert!(restored.show_list);
+        assert_eq!(restored.row_count, 2);
+        assert_eq!(restored.rows[0].name, "公司");
+
+        // Entered branch with empty input still shows its children.
+        let deep = vec!["常州二院".into(), "堡垒机".into()];
+        let deep_ctx = SnippetContext { book: &book, path: &deep, filter: SnippetFilter::All, now_ms: 1000, root_restore: false };
+        let level = derive_view(&params(&m, &commands, Some(&deep_ctx), "", 0));
+        assert_eq!(level.rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), vec!["地址", "密码", "账号"]);
+
+        // Empty library with root restore still falls back to the empty start screen.
         let empty_book = Book::from_doc(StoredDoc::default(), &crate::snippets::storage::XorTestSealer { key: 1, fail: false }, &mut LoadReport::default());
-        let empty_ctx = SnippetContext { book: &empty_book, path: &[], filter: SnippetFilter::All, now_ms: 1 };
+        let empty_ctx = SnippetContext { book: &empty_book, path: &[], filter: SnippetFilter::All, now_ms: 1, root_restore: true };
         let state = derive_view(&params(&m, &commands, Some(&empty_ctx), "", 0));
-        assert!(state.empty_note.as_deref().unwrap_or("").contains("暂无片段"));
+        assert!(!state.show_list);
+        assert!(state.rows.is_empty());
     }
 
     #[test]
@@ -1138,7 +1184,7 @@ mod tests {
         let commands = build_commands();
         let book = book_with_sample();
         let path = vec!["常州二院".into(), "堡垒机".into()];
-        let ctx = SnippetContext { book: &book, path: &path, filter: SnippetFilter::All, now_ms: 1000 };
+        let ctx = SnippetContext { book: &book, path: &path, filter: SnippetFilter::All, now_ms: 1000, root_restore: false };
         let state = derive_view(&params(&m, &commands, Some(&ctx), "", 0));
         let names: Vec<&str> = state.rows.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, vec!["地址", "密码", "账号"]);
@@ -1150,7 +1196,7 @@ mod tests {
         assert_eq!(state.rows[0].name, "密码");
         // Global search from root: full path initials hits password with breadcrumb.
         let root_path: Vec<String> = Vec::new();
-        let root_ctx = SnippetContext { book: &book, path: &root_path, filter: SnippetFilter::All, now_ms: 1000 };
+        let root_ctx = SnippetContext { book: &book, path: &root_path, filter: SnippetFilter::All, now_ms: 1000, root_restore: false };
         let state = derive_view(&params(&m, &commands, Some(&root_ctx), "czeybljmm", 0));
         assert_eq!(state.rows[0].name, "密码");
         assert_eq!(state.rows[0].sub.as_deref(), Some("常州二院 › 堡垒机"));
@@ -1165,7 +1211,7 @@ mod tests {
         let commands = build_commands();
         let book = book_with_sample();
         let path: Vec<String> = Vec::new();
-        let ctx = SnippetContext { book: &book, path: &path, filter: SnippetFilter::All, now_ms: 1000 };
+        let ctx = SnippetContext { book: &book, path: &path, filter: SnippetFilter::All, now_ms: 1000, root_restore: false };
         let state = derive_view(&params(&m, &commands, Some(&ctx), "HOSP001", 0));
         assert_eq!(state.rows[0].name, "常州二院");
         assert!(matches!(&state.rows[0].action, ViewAction::Snippet(s) if s.path == vec!["常州二院"]));
@@ -1184,7 +1230,7 @@ mod tests {
         let commands = build_commands();
         let book = book_with_sample();
         let path: Vec<String> = Vec::new();
-        let ctx = SnippetContext { book: &book, path: &path, filter: SnippetFilter::All, now_ms: 1000 };
+        let ctx = SnippetContext { book: &book, path: &path, filter: SnippetFilter::All, now_ms: 1000, root_restore: false };
         let all = derive_view(&params(&m, &commands, Some(&ctx), "/snip", 0));
         assert_eq!(all.row_count, 2);
         assert!(all.footer.in_slash && all.footer.snippet_selected);
@@ -1194,7 +1240,7 @@ mod tests {
         assert_eq!(vault.rows[0].name, "常州二院");
         // Entering vault-only branch keeps only sensitive-bearing children.
         let vpath = vec!["常州二院".into(), "堡垒机".into()];
-        let vctx = SnippetContext { book: &book, path: &vpath, filter: SnippetFilter::VaultOnly, now_ms: 1000 };
+        let vctx = SnippetContext { book: &book, path: &vpath, filter: SnippetFilter::VaultOnly, now_ms: 1000, root_restore: false };
         let vault_level = derive_view(&params(&m, &commands, Some(&vctx), "", 0));
         assert_eq!(vault_level.row_count, 1);
         assert_eq!(vault_level.rows[0].name, "密码");
