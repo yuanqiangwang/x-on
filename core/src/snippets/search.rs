@@ -124,7 +124,8 @@ impl SnippetIndex {
                     });
                     self.visit_branch(child, path, &ids);
                 }
-                Node::Leaf(value) => {
+                Node::Leaf(leaf) => {
+                    let value = &leaf.value;
                     let value_trim = value.trim();
                     let value_fields = if value_trim.is_empty() { None } else { Some(pinyin_fields(value_trim)) };
                     self.push(IndexedNode {
@@ -367,7 +368,7 @@ pub fn search_nodes(
 fn level_subtitle(node: &Node) -> String {
     match node {
         Node::Branch(b) => format!("分支 · {} 项", b.child_count()),
-        Node::Leaf(v) => value_preview(v, ""),
+        Node::Leaf(leaf) => value_preview(&leaf.value, ""),
         Node::Secret(s) => {
             if s.pending_enc.is_some() {
                 "敏感 · 待确认改密".to_string()

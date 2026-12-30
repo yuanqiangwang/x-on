@@ -28,8 +28,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-    VIRTUAL_KEY, VK_CONTROL, VK_V,
+    VIRTUAL_KEY, VK_A, VK_CONTROL, VK_V,
 };
+use xon_core::snippets::PasteMode;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId, IsWindow, SetForegroundWindow,
 };
@@ -235,11 +236,27 @@ fn key_input(vk: VIRTUAL_KEY, up: bool) -> INPUT {
     }
 }
 
+/// Key sequence injected by `send_paste`: Ctrl+V for append, Ctrl+A then Ctrl+V
+/// (Ctrl held throughout) for replace.
+fn paste_inputs(mode: PasteMode) -> Vec<INPUT> {
+    let mut inputs = Vec::with_capacity(6);
+    inputs.push(key_input(VK_CONTROL, false));
+    if mode == PasteMode::Replace {
+        inputs.push(key_input(VK_A, false));
+        inputs.push(key_input(VK_A, true));
+    }
+    inputs.push(key_input(VK_V, false));
+    inputs.push(key_input(VK_V, true));
+    inputs.push(key_input(VK_CONTROL, true));
+    inputs
+}
+
 /// Restore focus to the captured target, verify it actually became foreground,
-/// then send exactly one Ctrl+V key sequence. Returns the number of input
-/// events actually inserted (expected 4). Never sends keys when focus or
-/// integrity checks fail.
-pub fn send_ctrl_v(target: PasteTarget) -> Result<u32, String> {
+/// then send one paste sequence in a single SendInput call (Ctrl+V, or Ctrl+A
+/// followed by Ctrl+V for `PasteMode::Replace`). Returns the number of input
+/// events actually inserted (4 for append, 6 for replace). Never sends keys when
+/// focus or integrity checks fail.
+pub fn send_paste(target: PasteTarget, mode: PasteMode) -> Result<u32, String> {
     if target.elevated_block {
         return Err("目标窗口权限更高（UIPI），已保留剪贴板".to_string());
     }
@@ -260,17 +277,13 @@ pub fn send_ctrl_v(target: PasteTarget) -> Result<u32, String> {
         if !confirmed {
             return Err("未能确认目标窗口焦点，已保留剪贴板".to_string());
         }
-        let inputs = [
-            key_input(VK_CONTROL, false),
-            key_input(VK_V, false),
-            key_input(VK_V, true),
-            key_input(VK_CONTROL, true),
-        ];
+        let inputs = paste_inputs(mode);
+        let expected = inputs.len();
         let sent = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-        if sent == 4 {
+        if sent as usize == expected {
             Ok(sent)
         } else {
-            Err(format!("SendInput 仅插入 {sent}/4 个事件，已保留剪贴板"))
+            Err(format!("SendInput 仅插入 {sent}/{expected} 个事件，已保留剪贴板"))
         }
     }
 }
@@ -288,11 +301,19 @@ mod tests {
     #[test]
     fn elevated_or_dead_target_degrades_before_sending_input() {
         // Higher-integrity (UIPI) target: must return an error, never send keys.
-        let err = send_ctrl_v(PasteTarget { hwnd: 0, pid: 0, elevated_block: true }).unwrap_err();
-        assert!(err.contains("UIPI") && err.contains("保留剪贴板"), "{err}");
-        // Non-elevated but already-closed target also degrades before SendInput.
-        let err = send_ctrl_v(PasteTarget { hwnd: 0, pid: 0, elevated_block: false }).unwrap_err();
-        assert!(err.contains("目标窗口已关闭"), "{err}");
+        for mode in [PasteMode::Append, PasteMode::Replace] {
+            let err = send_paste(PasteTarget { hwnd: 0, pid: 0, elevated_block: true }, mode).unwrap_err();
+            assert!(err.contains("UIPI") && err.contains("保留剪贴板"), "{err}");
+            // Non-elevated but already-closed target also degrades before SendInput.
+            let err = send_paste(PasteTarget { hwnd: 0, pid: 0, elevated_block: false }, mode).unwrap_err();
+            assert!(err.contains("目标窗口已关闭"), "{err}");
+        }
+    }
+
+    #[test]
+    fn paste_input_count_matches_mode() {
+        assert_eq!(paste_inputs(PasteMode::Append).len(), 4);
+        assert_eq!(paste_inputs(PasteMode::Replace).len(), 6);
     }
 
     fn read_format_dword(hwnd: HWND, name: &str) -> Option<u32> {

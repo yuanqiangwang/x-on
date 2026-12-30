@@ -2,10 +2,11 @@
 //!
 //! Node forms (on disk, inside `snippets.json`):
 //! - branch  = JSON object; reserved keys `$uid` (stable UUID), `$id` (ID/alias array)
-//! - normal leaf = JSON string
+//! - normal leaf = JSON string, or `{ "$value": "...", "$paste": "append"|"replace" }`
+//!   when it carries a paste-mode override
 //! - secret leaf = JSON object `{ "$secret": "<base64 DPAPI ciphertext>", "$uid": ...,
 //!   "$modifiedAt": ..., "$pending": ..., "$pendingSince": ..., "$history": [...],
-//!   "$policy": {...} }`
+//!   "$policy": {...}, "$paste": ... }`
 //!
 //! User keys beginning with `$` are illegal. The tree is structurally transparent:
 //! branch structure, key names and normal leaf values are plaintext; only secret
@@ -182,6 +183,17 @@ impl Branch {
         })
     }
 
+    /// Whether any direct child is a secret leaf (login-point layer).
+    pub fn has_secret_child(&self) -> bool {
+        self.children.values().any(|n| matches!(n, Node::Secret(_)))
+    }
+
+    /// Layer default paste mode: replace when the same layer contains any
+    /// secret leaf, otherwise append.
+    pub fn default_paste_mode(&self) -> PasteMode {
+        if self.has_secret_child() { PasteMode::Replace } else { PasteMode::Append }
+    }
+
     /// Children keys in the deterministic browsing order: branches first, then
     /// leaves, each group sorted by key (BTreeMap order).
     pub fn ordered_child_keys(&self) -> Vec<String> {
@@ -211,6 +223,8 @@ pub struct SecretLeaf {
     pub history: Vec<String>,
     pub policy: PasswordPolicy,
     pub modified_at: i64,
+    /// `$paste` override; see [`Leaf::paste`].
+    pub paste: Option<PasteMode>,
 }
 
 impl fmt::Debug for SecretLeaf {
@@ -238,6 +252,7 @@ impl SecretLeaf {
             history: Vec::new(),
             policy: PasswordPolicy::default(),
             modified_at: now,
+            paste: None,
         }
     }
 }
@@ -245,7 +260,7 @@ impl SecretLeaf {
 #[derive(Clone, PartialEq, Eq)]
 pub enum Node {
     Branch(Branch),
-    Leaf(String),
+    Leaf(Leaf),
     Secret(SecretLeaf),
 }
 
@@ -311,6 +326,13 @@ impl Node {
     pub fn has_pending(&self) -> bool {
         matches!(self, Node::Secret(s) if s.pending_enc.is_some())
     }
+    pub fn paste_override(&self) -> Option<PasteMode> {
+        match self {
+            Node::Leaf(l) => l.paste,
+            Node::Secret(s) => s.paste,
+            Node::Branch(_) => None,
+        }
+    }
     pub fn has_secret_in_subtree(&self) -> bool {
         match self {
             Node::Secret(_) => true,
@@ -328,7 +350,7 @@ impl Node {
     /// Normal leaf string or secret ciphertext wrapper serialized to JSON.
     pub fn to_json(&self) -> Value {
         match self {
-            Node::Leaf(v) => Value::String(v.clone()),
+            Node::Leaf(l) => l.to_json(),
             Node::Branch(b) => b.to_json(),
             Node::Secret(s) => s.to_json(),
         }
@@ -379,7 +401,84 @@ impl SecretLeaf {
         if self.policy != PasswordPolicy::default() {
             map.insert("$policy".to_string(), serde_json::to_value(&self.policy).unwrap_or(Value::Null));
         }
+        if let Some(mode) = self.paste {
+            map.insert("$paste".to_string(), Value::String(mode.as_str().to_string()));
+        }
         Value::Object(map)
+    }
+}
+
+/// Paste behavior for a leaf pasted into the target window.
+/// `Append` keeps the current text, `Replace` selects all (`Ctrl+A`) before
+/// pasting (`Ctrl+V`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PasteMode {
+    Append,
+    Replace,
+}
+
+impl PasteMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PasteMode::Append => "append",
+            PasteMode::Replace => "replace",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "append" => Some(PasteMode::Append),
+            "replace" => Some(PasteMode::Replace),
+            _ => None,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            PasteMode::Append => "追加",
+            PasteMode::Replace => "替换",
+        }
+    }
+}
+
+/// Normal leaf. Serialized as a bare JSON string unless a `$paste` override is
+/// present (then as `{ "$value": "...", "$paste": "append"|"replace" }`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Leaf {
+    pub value: String,
+    /// `$paste` override; `None` = follow the layer default (replace when the
+    /// same layer contains any secret leaf, otherwise append).
+    pub paste: Option<PasteMode>,
+}
+
+impl Leaf {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self { value: value.into(), paste: None }
+    }
+}
+
+impl From<String> for Leaf {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<&str> for Leaf {
+    fn from(value: &str) -> Self {
+        Self::new(value)
+    }
+}
+
+impl Leaf {
+    pub fn to_json(&self) -> Value {
+        match self.paste {
+            None => Value::String(self.value.clone()),
+            Some(mode) => {
+                let mut map = Map::new();
+                map.insert("$value".to_string(), Value::String(self.value.clone()));
+                map.insert("$paste".to_string(), Value::String(mode.as_str().to_string()));
+                Value::Object(map)
+            }
+        }
     }
 }
 
@@ -546,6 +645,10 @@ fn parse_secret_obj(obj: &Map<String, Value>, report: &mut ParseReport, path: &[
                     report.skip(&path_display(path), "$policy 无效，已使用默认策略");
                 }
             }
+            "$paste" => match v.as_str().and_then(PasteMode::parse) {
+                Some(m) => leaf.paste = Some(m),
+                None => report.skip(&path_display(path), "$paste 必须是 append 或 replace，已忽略"),
+            },
             other if other.starts_with('$') => {
                 return Err(format!("敏感叶含未知保留键 {other}"));
             }
@@ -557,20 +660,46 @@ fn parse_secret_obj(obj: &Map<String, Value>, report: &mut ParseReport, path: &[
     Ok(leaf)
 }
 
+fn parse_leaf_obj(obj: &Map<String, Value>, report: &mut ParseReport, path: &[String]) -> Result<Leaf, String> {
+    let value = obj
+        .get("$value")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "$value 必须是字符串".to_string())?;
+    let mut leaf = Leaf::new(value);
+    for (k, v) in obj {
+        match k.as_str() {
+            "$value" => {}
+            "$paste" => match v.as_str().and_then(PasteMode::parse) {
+                Some(m) => leaf.paste = Some(m),
+                None => report.skip(&path_display(path), "$paste 必须是 append 或 replace，已忽略"),
+            },
+            other if other.starts_with('$') => {
+                return Err(format!("普通叶含未知保留键 {other}"));
+            }
+            other => {
+                return Err(format!("普通叶不能包含普通键 {other}"));
+            }
+        }
+    }
+    Ok(leaf)
+}
+
 fn parse_node(v: &Value, depth: usize, report: &mut ParseReport, path: &[String]) -> Result<Node, String> {
     if depth > MAX_DEPTH {
         return Err(format!("超过最大深度 {MAX_DEPTH} 层"));
     }
     match v {
-        Value::String(s) => Ok(Node::Leaf(s.clone())),
+        Value::String(s) => Ok(Node::Leaf(Leaf::new(s.clone()))),
         Value::Object(obj) => {
             if obj.contains_key("$secret") {
                 parse_secret_obj(obj, report, path).map(Node::Secret)
+            } else if obj.contains_key("$value") {
+                parse_leaf_obj(obj, report, path).map(Node::Leaf)
             } else {
                 parse_branch_obj(obj, depth, report, path).map(Node::Branch)
             }
         }
-        _ => Err("节点只能是字符串（普通叶）、对象（分支）或 $secret 对象（敏感叶）".to_string()),
+        _ => Err("节点只能是字符串（普通叶）、对象（分支）、$secret 对象（敏感叶）或 $value 对象（带覆盖项的普通叶）".to_string()),
     }
 }
 
@@ -673,7 +802,7 @@ mod tests {
         let mut root = Branch::new();
         let mut hos = Branch::new();
         hos.ids = vec!["HOSP001".into(), "常州二院".into()];
-        hos.children.insert("账号".into(), Node::Leaf("zhangsan".into()));
+        hos.children.insert("账号".into(), Node::Leaf(Leaf::new("zhangsan")));
         host_secret(&mut hos, "密码", "ZW5j", 1234);
         root.children.insert("常州二院".into(), Node::Branch(hos));
         let v = root.to_json();
@@ -686,6 +815,46 @@ mod tests {
         assert!(!report.has_problems());
         assert_eq!(back.children["常州二院"].to_json(), v["常州二院"]);
         assert_eq!(format!("{back:?}").contains("ZW5j"), false);
+    }
+
+    #[test]
+    fn paste_mode_override_roundtrip_and_tolerant_parse() {
+        let mut root = Branch::new();
+        let mut leaf = Leaf::new("value");
+        leaf.paste = Some(PasteMode::Replace);
+        root.children.insert("替换叶".into(), Node::Leaf(leaf));
+        let mut sec = SecretLeaf::new("ZW5j".into(), 1);
+        sec.paste = Some(PasteMode::Append);
+        root.children.insert("追加敏感".into(), Node::Secret(sec));
+        root.children.insert("默认叶".into(), Node::Leaf(Leaf::new("plain")));
+
+        let v = root.to_json();
+        assert_eq!(v["默认叶"], Value::String("plain".into()));
+        assert_eq!(v["替换叶"]["$value"], "value");
+        assert_eq!(v["替换叶"]["$paste"], "replace");
+        assert_eq!(v["追加敏感"]["$paste"], "append");
+
+        let mut report = ParseReport::default();
+        let back = parse_root(&v, &mut report).unwrap();
+        assert!(!report.has_problems(), "{:?}", report.errors);
+        assert_eq!(back.children["替换叶"], Node::Leaf(Leaf { value: "value".into(), paste: Some(PasteMode::Replace) }));
+        assert_eq!(back.children["追加敏感"].paste_override(), Some(PasteMode::Append));
+        assert_eq!(back.children["默认叶"].paste_override(), None);
+
+        // Invalid $paste is ignored with a report instead of dropping the leaf.
+        let bad = json!({
+            "$uid": "r",
+            "坏覆盖": {"$value": "still-here", "$paste": "bogus"},
+            "坏敏感": {"$secret": "ZW5j", "$paste": "bogus"}
+        });
+        let mut report = ParseReport::default();
+        let node = parse_node_at(&bad["坏覆盖"], 1, &mut report, &["坏覆盖".into()]).unwrap();
+        assert!(matches!(&node, Node::Leaf(l) if l.value == "still-here" && l.paste.is_none()));
+        assert_eq!(report.skipped, 1);
+        let mut report = ParseReport::default();
+        let node = parse_node_at(&bad["坏敏感"], 1, &mut report, &["坏敏感".into()]).unwrap();
+        assert!(matches!(&node, Node::Secret(s) if s.paste.is_none()));
+        assert_eq!(report.skipped, 1);
     }
 
     fn host_secret(branch: &mut Branch, key: &str, enc: &str, now: i64) {

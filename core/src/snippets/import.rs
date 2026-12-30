@@ -391,13 +391,13 @@ pub fn apply_import(
                     let parent = &op.path[..op.path.len() - 1];
                     let key = &op.path[op.path.len() - 1];
                     let p = ensure_branch_node(&mut book.root, parent).map_err(|_| "父分支不可用".to_string())?;
-                    p.children.insert(key.clone(), Node::Leaf(v));
+                    p.children.insert(key.clone(), Node::Leaf(v.into()));
                     updated += 1;
                 } else {
                     let parent = &op.path[..op.path.len() - 1];
                     let key = &op.path[op.path.len() - 1];
                     let p = ensure_branch_node(&mut book.root, parent).map_err(|_| "父分支不可用".to_string())?;
-                    p.children.insert(key.clone(), Node::Leaf(v));
+                    p.children.insert(key.clone(), Node::Leaf(v.into()));
                     added += 1;
                 }
             }

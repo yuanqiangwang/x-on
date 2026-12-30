@@ -13,7 +13,7 @@ pub mod storage;
 pub use crypto::PlainSecret;
 pub use model::{
     is_allowed_address, join_list, new_uid, split_list, validate_key, NodeKind, PasswordPolicy,
-    SNIPPETS_FILE, SNIPPET_FILE_VERSION, V1_BACKUP_FILE,
+    PasteMode, SNIPPETS_FILE, SNIPPET_FILE_VERSION, V1_BACKUP_FILE,
 };
 pub use search::{
     browse_level, breadcrumb, search_nodes, SnippetFilter, SnippetHit, SnippetIndex,

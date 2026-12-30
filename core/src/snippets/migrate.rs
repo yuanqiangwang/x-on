@@ -201,7 +201,7 @@ pub fn migrate_v1(root: &Value) -> Result<Migrated, String> {
 
         let mut leaves = 0usize;
         if !account.is_empty() {
-            branch.children.insert("账号".to_string(), Node::Leaf(account));
+            branch.children.insert("账号".to_string(), Node::Leaf(account.into()));
             leaves += 1;
         }
         let mut usage_node_uid: Option<String> = None;
@@ -218,16 +218,16 @@ pub fn migrate_v1(root: &Value) -> Result<Migrated, String> {
             }
         }
         if !address.is_empty() {
-            branch.children.insert("地址".to_string(), Node::Leaf(address));
+            branch.children.insert("地址".to_string(), Node::Leaf(address.into()));
             leaves += 1;
         }
         if !sensitive && !body.is_empty() {
-            branch.children.insert("正文".to_string(), Node::Leaf(body));
+            branch.children.insert("正文".to_string(), Node::Leaf(body.into()));
             leaves += 1;
         } else if sensitive && !body.is_empty() {
             // Defensive: v1 sensitive entries never carried body, but if a hand
             // edited file does, keep it as a normal leaf instead of losing data.
-            branch.children.insert("正文".to_string(), Node::Leaf(body));
+            branch.children.insert("正文".to_string(), Node::Leaf(body.into()));
             leaves += 1;
         }
         report.migrated += 1;
