@@ -47,7 +47,8 @@ roadmap 已整体作废，原文保留在 Git 历史中；其中仍成立的取�
 ### B. 激活已有窗口（ADR 0004，草稿）
 
 Enter 默认激活已运行应用的已有窗口，`Ctrl+Enter` 改为新开实例，管理员运行降级到
-`Ctrl+Shift+Enter` + 右键菜单（现状：`Ctrl+Enter` 与 `Ctrl+Shift+Enter` 都是管理员运行）。
+`Ctrl+Shift+Enter` + 右键菜单。进度：管理员运行已于 2026-12-30 移到 `Ctrl+Shift+Enter`
+（应用行 `Ctrl+Enter` 暂为普通启动）；Enter 激活已有窗口与 `Ctrl+Enter` 新开实例尚未实现。
 实现前待确认项见 ADR 0004（进程匹配性能、管理员/UWP/托盘应用回退、是否标识已运行状态）。
 
 ## 四、架构候选（值得探索，非必须）

@@ -818,7 +818,7 @@ impl Renderer {
                 }
                 if !f.in_slash && !f.snippet_selected {
                     groups.push(vec![
-                        ("Ctrl+↵", true),
+                        ("Ctrl+Shift+↵", true),
                         (" 管理员 · ", false),
                         ("Alt+序号", true),
                         (" 速启", false),

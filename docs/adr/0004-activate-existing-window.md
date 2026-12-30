@@ -65,3 +65,4 @@ Raycast / Flow Launcher / Alfred / PowerToys Run 的约定一致：**默认激�
 | --- | --- |
 | 2026-12-29 | 草稿：记录"默认激活已有窗口、新开为显式操作"的决策方向与待确认项，尚未实现 |
 | 2026-12-29 | 键位定版：Ctrl+Enter 现为管理员运行但很少用，改为新开实例；管理员运行降级至 Ctrl+Shift+Enter（系统约定）+ 右键菜单 |
+| 2026-12-30 | 管理员运行先行落地至 Ctrl+Shift+Enter（应用行 Ctrl+Enter 暂为普通启动，片段叶 Ctrl+Enter 仍为覆盖粘贴）；「Enter 激活已有窗口」与「Ctrl+Enter 新开实例」待后续实现 |

@@ -2988,7 +2988,7 @@ unsafe fn handle_key_down(hwnd: HWND, state: &mut App, vk: u32, msg: u32, wparam
         }
         if vk == VK_RETURN.0 as u32 {
             // Inside snippet context Ctrl+Enter is a paste modifier for leaves;
-            // non-snippet rows keep Ctrl+Enter as admin launch.
+            // admin launch on app rows requires Shift (Ctrl+Shift+Enter).
             if let Some(RowAction::Snippet(sref)) = state.selected_row_action() {
                 if sref.kind == NodeKind::Branch {
                     state.enter_snippet_branch(hwnd, sref.path);
@@ -2996,7 +2996,7 @@ unsafe fn handle_key_down(hwnd: HWND, state: &mut App, vk: u32, msg: u32, wparam
                     state.snippet_paste_action(hwnd, &sref.path, sref.kind, true);
                 }
             } else {
-                state.activate(state.selected, true, hwnd);
+                state.activate(state.selected, shift, hwnd);
             }
             return Some(LRESULT(0));
         }

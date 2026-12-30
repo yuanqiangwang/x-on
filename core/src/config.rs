@@ -205,7 +205,7 @@ pub const DEFAULT_SETTINGS_TEMPLATE: &str = r#"{
   // 敏感条目密码仅以 DPAPI 密文存储，元数据明文；snippets.json 不是加密数据库
   "snippets_enabled": false,
   // 片段叶粘贴习惯："append" = Enter 追加(Ctrl+V)、Ctrl+Enter 覆盖(Ctrl+A+Ctrl+V)（默认）；
-  // "replace" = 反转：Enter 覆盖、Ctrl+Enter 追加。Shift+Enter 始终仅复制。片段叶上下文优先于应用行的 Ctrl+Enter。改后立即生效
+  // "replace" = 反转：Enter 覆盖、Ctrl+Enter 追加。Shift+Enter 始终仅复制。片段叶上下文优先于应用行的 Ctrl+Enter（应用管理员运行用 Ctrl+Shift+Enter）。改后立即生效
   "snippet_paste_default": "append"
 }"#;
 
