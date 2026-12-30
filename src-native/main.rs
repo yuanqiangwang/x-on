@@ -558,16 +558,14 @@ impl App {
         self.hide(hwnd);
         match target {
             Some(t) => match clipboard::send_paste(t, paste_mode) {
-                Ok(out) => {
+                Ok(sent) => {
                     self.trace(
                         "snippet_paste",
                         &format!(
-                            "kind={diag} mode={} requested={} downgraded={} target_pid={} sent={}",
-                            out.actual.as_str(),
+                            "kind={diag} mode={} target_pid={} sent={}",
                             paste_mode.as_str(),
-                            out.downgraded as u8,
                             t.pid,
-                            out.sent
+                            sent
                         ),
                     );
                     true
@@ -599,7 +597,7 @@ impl App {
     fn snippet_enter_action(&mut self, hwnd: HWND, sref: &SnippetRef) {
         match sref.kind {
             NodeKind::Branch => self.enter_snippet_branch(hwnd, sref.path.clone()),
-            NodeKind::Normal | NodeKind::Secret => self.snippet_paste_action(hwnd, &sref.path, sref.kind),
+            NodeKind::Normal | NodeKind::Secret => self.snippet_paste_action(hwnd, &sref.path, sref.kind, false),
         }
     }
 
@@ -622,7 +620,7 @@ impl App {
         self.recompute(hwnd);
     }
 
-    fn snippet_paste_action(&mut self, hwnd: HWND, path: &[String], kind: NodeKind) {
+    fn snippet_paste_action(&mut self, hwnd: HWND, path: &[String], kind: NodeKind, ctrl: bool) {
         let (text, diag) = match kind {
             NodeKind::Normal => {
                 let Some(v) = self.snippet_book.as_ref().and_then(|b| b.normal_value(path)) else {
@@ -646,62 +644,13 @@ impl App {
             },
             NodeKind::Branch => return,
         };
-        let paste_mode = self
-            .snippet_book
-            .as_ref()
-            .and_then(|b| b.paste_mode(path))
-            .unwrap_or(PasteMode::Append);
+        let paste_mode = PasteMode::for_enter(self.cfg.snippet_paste_mode(), ctrl);
         if self.deliver_snippet_value(hwnd, &text, true, false, diag, paste_mode) {
             self.record_snippet_use(path);
             if !path.is_empty() {
                 let parent = &path[..path.len() - 1];
                 let key = &path[path.len() - 1];
                 self.snip_restore = Some(RestoreState::record(parent, key, xon_core::usage::now_ms()));
-            }
-        }
-    }
-
-    fn set_snippet_paste_mode(&mut self, path: &[String], mode: Option<PasteMode>) {
-        let dir = self.dir.clone();
-        let old = match self.snippet_book.as_ref().and_then(|b| b.node_at(path)) {
-            Some(node) if !node.is_branch() => node.paste_override(),
-            _ => {
-                self.notify_user("xon", "片段不存在");
-                return;
-            }
-        };
-        let err = {
-            let Some(book) = self.snippet_book.as_mut() else { return };
-            match book.set_paste_override(path, mode) {
-                Ok(()) => match book.save(&JsonSnippetStorage::new(&dir)) {
-                    Ok(()) => None,
-                    Err(e) => {
-                        let _ = book.set_paste_override(path, old);
-                        Some(e)
-                    }
-                },
-                Err(e) => Some(e),
-            }
-        };
-        match err {
-            Some(e) => {
-                self.trace("snippet_paste_mode", "ok=0");
-                self.notify_user("xon", &format!("保存粘贴方式失败：{e}"));
-            }
-            None => {
-                let effective = self
-                    .snippet_book
-                    .as_ref()
-                    .and_then(|b| b.paste_mode(path))
-                    .unwrap_or(PasteMode::Append);
-                self.trace(
-                    "snippet_paste_mode",
-                    &format!(
-                        "override={} effective={}",
-                        mode.map(PasteMode::as_str).unwrap_or("default"),
-                        effective.as_str()
-                    ),
-                );
             }
         }
     }
@@ -907,6 +856,8 @@ impl App {
                 browsing: false,
                 acrylic_adjust: false,
                 snippet_selected: false,
+                snippet_leaf_selected: false,
+                snippet_enter_replace: false,
                 form_mode: true,
                 form_editing: editing,
             },
@@ -1455,28 +1406,10 @@ impl App {
         let is_secret = kind == NodeKind::Secret;
         let address_ok = kind == NodeKind::Normal
             && book.normal_value(&path).is_some_and(|v| is_allowed_address(v.trim()));
-        let paste_override = if is_branch {
-            None
-        } else {
-            book.node_at(&path).and_then(|n| n.paste_override())
-        };
         self.set_active(row as i32, hwnd);
         let mut items: Vec<(usize, String)> = Vec::new();
         if !is_branch {
             items.push((tray::CM_SNIP_COPY, "复制".to_string()));
-            let mark = |m: Option<PasteMode>| if paste_override == m { "（当前）" } else { "" };
-            items.push((
-                tray::CM_SNIP_PASTE_DEFAULT,
-                format!("粘贴方式：跟随默认{}", mark(None)),
-            ));
-            items.push((
-                tray::CM_SNIP_PASTE_APPEND,
-                format!("粘贴方式：追加{}", mark(Some(PasteMode::Append))),
-            ));
-            items.push((
-                tray::CM_SNIP_PASTE_REPLACE,
-                format!("粘贴方式：替换{}", mark(Some(PasteMode::Replace))),
-            ));
         }
         if address_ok {
             items.push((tray::CM_SNIP_OPEN_ADDRESS, "打开地址".to_string()));
@@ -1497,9 +1430,6 @@ impl App {
         self.modal_guard = self.modal_guard.saturating_sub(1);
         match picked {
             Some(tray::CM_SNIP_COPY) => self.snippet_copy_action(hwnd, &path, kind, false),
-            Some(tray::CM_SNIP_PASTE_DEFAULT) => self.set_snippet_paste_mode(&path, None),
-            Some(tray::CM_SNIP_PASTE_APPEND) => self.set_snippet_paste_mode(&path, Some(PasteMode::Append)),
-            Some(tray::CM_SNIP_PASTE_REPLACE) => self.set_snippet_paste_mode(&path, Some(PasteMode::Replace)),
             Some(tray::CM_SNIP_GENERATE) => self.snippet_generate_new_password(hwnd, &path),
             Some(tray::CM_SNIP_OPEN_ADDRESS) => self.snippet_open_address(hwnd, &path),
             Some(tray::CM_SNIP_NEW_CHILD) => self.open_form_new(hwnd, path.clone()),
@@ -1708,6 +1638,7 @@ impl App {
             filter: self.snip_filter,
             now_ms,
             root_restore,
+            paste_default: self.cfg.snippet_paste_mode(),
         });
         derive_view(&ViewParams {
             query: raw,
@@ -3056,11 +2987,13 @@ unsafe fn handle_key_down(hwnd: HWND, state: &mut App, vk: u32, msg: u32, wparam
             return Some(LRESULT(0));
         }
         if vk == VK_RETURN.0 as u32 {
+            // Inside snippet context Ctrl+Enter is a paste modifier for leaves;
+            // non-snippet rows keep Ctrl+Enter as admin launch.
             if let Some(RowAction::Snippet(sref)) = state.selected_row_action() {
                 if sref.kind == NodeKind::Branch {
                     state.enter_snippet_branch(hwnd, sref.path);
                 } else {
-                    state.open_form_edit_leaf(hwnd, &sref.path);
+                    state.snippet_paste_action(hwnd, &sref.path, sref.kind, true);
                 }
             } else {
                 state.activate(state.selected, true, hwnd);
@@ -3173,7 +3106,7 @@ unsafe fn handle_key_down(hwnd: HWND, state: &mut App, vk: u32, msg: u32, wparam
                 } else if shift {
                     state.snippet_copy_action(hwnd, &sref.path, sref.kind, true);
                 } else {
-                    state.snippet_paste_action(hwnd, &sref.path, sref.kind);
+                    state.snippet_paste_action(hwnd, &sref.path, sref.kind, false);
                 }
             } else {
                 state.activate(state.selected, shift && ctrl, hwnd);

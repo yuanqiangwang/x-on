@@ -801,9 +801,12 @@ impl Renderer {
                     groups.push(vec![("←→", true), (" 浓度", false)]);
                 }
                 if f.has_valid_selection {
-                    if f.snippet_selected {
-                        groups.push(vec![("↵", true), (" 粘贴/进入", false)]);
+                    if f.snippet_leaf_selected {
+                        groups.push(vec![("↵", true), (if f.snippet_enter_replace { " 覆盖" } else { " 追加" }, false)]);
+                        groups.push(vec![("Ctrl+↵", true), (if f.snippet_enter_replace { " 追加" } else { " 覆盖" }, false)]);
                         groups.push(vec![("Shift+↵", true), (" 仅复制", false)]);
+                    } else if f.snippet_selected {
+                        groups.push(vec![("↵", true), (" 进入", false)]);
                     } else {
                         let verb = if f.in_slash {
                             if f.active_cmd { " 应用" } else { " 确认" }
@@ -813,17 +816,13 @@ impl Renderer {
                         groups.push(vec![("↵", true), (verb, false)]);
                     }
                 }
-                if !f.in_slash {
-                    if f.snippet_selected {
-                        groups.push(vec![("Ctrl+↵", true), (" 编辑/进入", false)]);
-                    } else {
-                        groups.push(vec![
-                            ("Ctrl+↵", true),
-                            (" 管理员 · ", false),
-                            ("Alt+序号", true),
-                            (" 速启", false),
-                        ]);
-                    }
+                if !f.in_slash && !f.snippet_selected {
+                    groups.push(vec![
+                        ("Ctrl+↵", true),
+                        (" 管理员 · ", false),
+                        ("Alt+序号", true),
+                        (" 速启", false),
+                    ]);
                 }
             }
             let esc_label = if f.active_cmd {

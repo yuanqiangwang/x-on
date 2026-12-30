@@ -19,7 +19,7 @@ use crate::snippets::crypto::{hmac_fingerprint, zeroize_bytes, PlainSecret};
 use crate::snippets::generator::{generate_unique_password, RngSource};
 use crate::snippets::migrate::{migrate_v1, MigrationReport};
 use crate::snippets::model::{
-    new_uid, parse_root, validate_key, Branch, Leaf, Node, ParseReport, PasswordPolicy, PasteMode,
+    new_uid, parse_root, validate_key, Branch, Leaf, Node, ParseReport, PasswordPolicy,
     SecretLeaf, HISTORY_LIMIT, MAX_DEPTH, SNIPPETS_FILE, SNIPPET_FILE_VERSION, V1_BACKUP_FILE,
 };
 use crate::snippets::search::SnippetIndex;
@@ -461,29 +461,6 @@ impl Book {
             Node::Leaf(l) => Some(l.value.as_str()),
             _ => None,
         }
-    }
-
-    /// Effective paste mode for a leaf: its `$paste` override if present,
-    /// otherwise the layer default (replace if the same layer has any secret
-    /// leaf, else append). Returns `None` for missing nodes / branches.
-    pub fn paste_mode(&self, path: &[String]) -> Option<PasteMode> {
-        let (key, parent) = path.split_last()?;
-        let branch = branch_at_ref(&self.root, parent)?;
-        let node = branch.children.get(key)?;
-        if node.is_branch() {
-            return None;
-        }
-        Some(node.paste_override().unwrap_or_else(|| branch.default_paste_mode()))
-    }
-
-    /// Set or clear (`None` = follow default) a leaf's `$paste` override.
-    pub fn set_paste_override(&mut self, path: &[String], mode: Option<PasteMode>) -> Result<(), String> {
-        match node_at_mut(&mut self.root, path).ok_or_else(|| "键不存在".to_string())? {
-            Node::Leaf(l) => l.paste = mode,
-            Node::Secret(s) => s.paste = mode,
-            Node::Branch(_) => return Err("目标不是叶节点".to_string()),
-        }
-        Ok(())
     }
 
     pub fn secret_at(&self, path: &[String]) -> Option<&SecretLeaf> {
@@ -1206,7 +1183,7 @@ mod tests {
         assert_eq!(b["旧普通叶"]["$value"], "legacy-value");
         assert_eq!(b["带覆盖"]["$uid"], covered_uid);
         assert_eq!(b["带覆盖"]["$value"], "obj-value");
-        assert_eq!(b["带覆盖"]["$paste"], "replace");
+        assert!(b["带覆盖"].get("$paste").is_none(), "legacy $paste must be dropped on save");
         assert_eq!(b["密码"]["$uid"], secret_uid);
         assert_eq!(b["子分支"]["$uid"], sub_uid);
         assert!(saved["usage"].as_object().unwrap().is_empty());
@@ -1289,62 +1266,6 @@ mod tests {
         let res = storage.save_after_v1_migration(&book.to_doc());
         assert!(res.is_err());
         assert_eq!(std::fs::read_to_string(storage.path()).unwrap(), v1_text);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn paste_mode_layer_default_and_per_leaf_override() {
-        let dir = temp_dir("paste-mode");
-        let storage = JsonSnippetStorage::new(&dir);
-        let sealer = XorTestSealer { key: 0x5a, fail: false };
-        let mut book = Book::from_doc(StoredDoc::default(), &sealer, &mut LoadReport::default());
-
-        // Plain layer (no secret leaf) -> append by default.
-        book.ensure_branch_path(&p(&["普通"])).unwrap();
-        book.create_normal_leaf(&p(&["普通", "文本"]), "hello").unwrap();
-        book.create_normal_leaf(&p(&["普通", "链接"]), "https://example.com").unwrap();
-        assert_eq!(book.paste_mode(&p(&["普通", "文本"])), Some(PasteMode::Append));
-        assert_eq!(book.paste_mode(&p(&["普通", "链接"])), Some(PasteMode::Append));
-
-        // Login layer (contains a secret leaf) -> replace for every leaf in it.
-        book.ensure_branch_path(&p(&["堡垒机"])).unwrap();
-        book.create_normal_leaf(&p(&["堡垒机", "账号"]), "zhangsan").unwrap();
-        book.create_normal_leaf(&p(&["堡垒机", "地址"]), "https://vpn.example.com").unwrap();
-        book.create_secret_leaf(
-            &p(&["堡垒机", "密码"]),
-            &PlainSecret::from_str("P@ssw0rd"),
-            &sealer,
-            1000,
-            &mut fixed_key,
-        )
-        .unwrap();
-        assert_eq!(book.paste_mode(&p(&["堡垒机", "账号"])), Some(PasteMode::Replace));
-        assert_eq!(book.paste_mode(&p(&["堡垒机", "地址"])), Some(PasteMode::Replace));
-        assert_eq!(book.paste_mode(&p(&["堡垒机", "密码"])), Some(PasteMode::Replace));
-
-        // `$paste` overrides the layer default in both directions.
-        book.set_paste_override(&p(&["堡垒机", "账号"]), Some(PasteMode::Append)).unwrap();
-        book.set_paste_override(&p(&["普通", "文本"]), Some(PasteMode::Replace)).unwrap();
-        book.set_paste_override(&p(&["堡垒机", "密码"]), Some(PasteMode::Append)).unwrap();
-        assert_eq!(book.paste_mode(&p(&["堡垒机", "账号"])), Some(PasteMode::Append));
-        assert_eq!(book.paste_mode(&p(&["普通", "文本"])), Some(PasteMode::Replace));
-        assert_eq!(book.paste_mode(&p(&["堡垒机", "密码"])), Some(PasteMode::Append));
-        // Other leaves in the same layers keep following the layer default.
-        assert_eq!(book.paste_mode(&p(&["堡垒机", "地址"])), Some(PasteMode::Replace));
-        assert_eq!(book.paste_mode(&p(&["普通", "链接"])), Some(PasteMode::Append));
-
-        // Branches / missing paths have no paste mode.
-        assert_eq!(book.paste_mode(&p(&["堡垒机"])), None);
-        assert_eq!(book.paste_mode(&p(&["不存在"])), None);
-
-        // Overrides survive save/load; clearing goes back to the layer default.
-        book.save(&storage).unwrap();
-        let (mut loaded, report) = Book::load(&storage, &sealer);
-        assert!(!report.has_problems(), "{:?}", report.errors);
-        assert_eq!(loaded.paste_mode(&p(&["堡垒机", "账号"])), Some(PasteMode::Append));
-        assert_eq!(loaded.paste_mode(&p(&["普通", "文本"])), Some(PasteMode::Replace));
-        loaded.set_paste_override(&p(&["堡垒机", "账号"]), None).unwrap();
-        assert_eq!(loaded.paste_mode(&p(&["堡垒机", "账号"])), Some(PasteMode::Replace));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

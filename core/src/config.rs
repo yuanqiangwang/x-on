@@ -10,6 +10,8 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+use crate::snippets::PasteMode;
+
 pub const DEFAULT_ACCELERATOR: &str = "Alt+Space";
 pub const DEFAULT_MATERIAL: &str = "opaque";
 
@@ -95,6 +97,10 @@ pub struct Config {
     /// 片段库开关（snake_case）：默认关闭；关闭时不读取 snippets.json、不进搜索池。
     #[serde(rename = "snippets_enabled", default)]
     pub snippets_enabled: bool,
+    /// 片段叶 Enter 的默认粘贴方式：`"append"`（默认）或 `"replace"`（反转 Enter / Ctrl+Enter）。
+    /// 存为字符串使未知值不破坏解析，生效时回退 append（同 material 策略）。
+    #[serde(rename = "snippet_paste_default", default = "Config::default_snippet_paste_default")]
+    pub snippet_paste_default: String,
 }
 
 impl Config {
@@ -109,6 +115,14 @@ impl Config {
     }
     fn default_material() -> String {
         DEFAULT_MATERIAL.to_string()
+    }
+    fn default_snippet_paste_default() -> String {
+        "append".to_string()
+    }
+
+    /// Effective `Enter` paste mode on snippet leaves (`append` for unknown values).
+    pub fn snippet_paste_mode(&self) -> PasteMode {
+        PasteMode::parse(&self.snippet_paste_default).unwrap_or(PasteMode::Append)
     }
 
     /// Effective configured Acrylic opacity, or `None` when missing / illegal (= auto).
@@ -147,6 +161,7 @@ impl Default for Config {
             acrylic_opacity: None,
             colors: HashMap::new(),
             snippets_enabled: false,
+            snippet_paste_default: "append".to_string(),
         }
     }
 }
@@ -188,7 +203,10 @@ pub const DEFAULT_SETTINGS_TEMPLATE: &str = r#"{
   "colors": {},
   // 片段库（默认关闭）：开启后读取同目录 snippets.json 并进入搜索池；关闭时零读取、零常驻开销
   // 敏感条目密码仅以 DPAPI 密文存储，元数据明文；snippets.json 不是加密数据库
-  "snippets_enabled": false
+  "snippets_enabled": false,
+  // 片段叶粘贴习惯："append" = Enter 追加(Ctrl+V)、Ctrl+Enter 覆盖(Ctrl+A+Ctrl+V)（默认）；
+  // "replace" = 反转：Enter 覆盖、Ctrl+Enter 追加。Shift+Enter 始终仅复制。片段叶上下文优先于应用行的 Ctrl+Enter。改后立即生效
+  "snippet_paste_default": "append"
 }"#;
 
 pub struct ConfigStore {
@@ -730,5 +748,24 @@ mod tests {
         assert!(parsed.snippets_enabled);
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(json.contains("\"snippets_enabled\":false"), "{json}");
+    }
+
+    #[test]
+    fn snippet_paste_default_parses_maps_and_falls_back() {
+        let def: Config = json5::from_str("{}").unwrap();
+        assert_eq!(def.snippet_paste_default, "append");
+        assert_eq!(def.snippet_paste_mode(), PasteMode::Append);
+        assert_eq!(PasteMode::for_enter(def.snippet_paste_mode(), false), PasteMode::Append);
+        assert_eq!(PasteMode::for_enter(def.snippet_paste_mode(), true), PasteMode::Replace);
+
+        let rep: Config = json5::from_str(r#"{ "snippet_paste_default": "replace" }"#).unwrap();
+        assert_eq!(rep.snippet_paste_mode(), PasteMode::Replace);
+        assert_eq!(PasteMode::for_enter(rep.snippet_paste_mode(), false), PasteMode::Replace);
+        assert_eq!(PasteMode::for_enter(rep.snippet_paste_mode(), true), PasteMode::Append);
+
+        let bad: Config = json5::from_str(r#"{ "snippet_paste_default": "weird" }"#).unwrap();
+        assert_eq!(bad.snippet_paste_mode(), PasteMode::Append);
+        assert!(DEFAULT_SETTINGS_TEMPLATE.contains("\"snippet_paste_default\": \"append\""));
+        assert!(DEFAULT_SETTINGS_TEMPLATE.contains("Ctrl+Enter 追加"));
     }
 }

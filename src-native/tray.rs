@@ -38,9 +38,6 @@ pub const CM_SNIP_EDIT: usize = 205;
 pub const CM_SNIP_DELETE: usize = 206;
 pub const CM_SNIP_RENAME: usize = 207;
 pub const CM_SNIP_NEW_CHILD: usize = 208;
-pub const CM_SNIP_PASTE_DEFAULT: usize = 209;
-pub const CM_SNIP_PASTE_APPEND: usize = 210;
-pub const CM_SNIP_PASTE_REPLACE: usize = 211;
 
 pub const TID_ADD_PORTABLE: usize = 1001;
 pub const TID_OPEN_CONFIG: usize = 1002;

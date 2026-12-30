@@ -391,7 +391,7 @@ pub fn apply_import(
                 let p = ensure_branch_node(&mut book.root, parent).map_err(|_| "父分支不可用".to_string())?;
                 if existed {
                     // Target is a leaf (branch conflicts were skipped above). Updating
-                    // a normal leaf keeps its `$uid` (and `$paste` override).
+                    // a normal leaf keeps its `$uid`.
                     match p.children.get_mut(key) {
                         Some(Node::Leaf(old)) => old.value = v,
                         _ => {

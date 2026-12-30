@@ -26,21 +26,13 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationValuePattern, UIA_EditControlTypeId,
-    UIA_ValuePatternId,
-};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
-};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
     VIRTUAL_KEY, VK_A, VK_CONTROL, VK_V,
 };
 use xon_core::snippets::PasteMode;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IsWindow,
-    SetForegroundWindow, GUITHREADINFO,
+    GetForegroundWindow, GetWindowThreadProcessId, IsWindow, SetForegroundWindow,
 };
 
 fn wide_z(s: &str) -> Vec<u16> {
@@ -259,129 +251,12 @@ fn paste_inputs(mode: PasteMode) -> Vec<INPUT> {
     inputs
 }
 
-/// Outcome of a paste injection; `actual` may differ from the requested mode when
-/// replace was downgraded to plain Ctrl+V because no text input was focused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PasteOutcome {
-    pub sent: u32,
-    pub actual: PasteMode,
-    pub downgraded: bool,
-}
-
-/// UIA summary of the currently focused element (only what the rule needs).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UiaFocusInfo {
-    pub pid: i32,
-    pub control_type: i32,
-    pub has_value_pattern: bool,
-    pub value_read_only: bool,
-}
-
-/// Native window classes whose focused child is a real text-edit control.
-fn is_native_edit_class(class: &str) -> bool {
-    let c = class.to_ascii_lowercase();
-    c == "edit" || c.starts_with("richedit") || c.starts_with("scintilla")
-}
-
-/// Pure decision for whether it is safe to send Ctrl+A before Ctrl+V.
-///
-/// - Native caret / native edit control class -> text input, Ctrl+A selects text.
-/// - Otherwise (browsers render their own caret, so `hwndCaret` is 0) require a
-///   UIA `Edit` control belonging to the target process with a writable
-///   `ValuePattern`. Dropdown-only `ComboBox`, `Text`/`ListItem` items in Explorer,
-///   and web-page `Document` roots do not match, so file lists are never selected.
-fn is_text_input_focus(has_caret: bool, edit_class: bool, uia: Option<&UiaFocusInfo>, target_pid: u32) -> bool {
-    if has_caret || edit_class {
-        return true;
-    }
-    match uia {
-        Some(u) => {
-            u.pid == target_pid as i32
-                && u.control_type == UIA_EditControlTypeId.0
-                && u.has_value_pattern
-                && !u.value_read_only
-        }
-        None => false,
-    }
-}
-
-fn class_name_of(hwnd: HWND) -> String {
-    if hwnd.0.is_null() {
-        return String::new();
-    }
-    let mut buf = [0u16; 256];
-    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
-    String::from_utf16_lossy(&buf[..n.max(0) as usize])
-}
-
-/// UIA cross-process queries can block if the target hangs; run them on a
-/// short-lived worker thread with a timeout so the UI thread never stalls.
-fn query_uia_focus(target_hwnd: HWND, timeout_ms: u64) -> Option<UiaFocusInfo> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let raw = target_hwnd.0 as usize;
-    std::thread::spawn(move || {
-        let hwnd = HWND(raw as *mut c_void);
-        let info = unsafe { uia_focus_info(hwnd) };
-        let _ = tx.send(info);
-    });
-    rx.recv_timeout(Duration::from_millis(timeout_ms)).ok().flatten()
-}
-
-unsafe fn uia_focus_info(target_hwnd: HWND) -> Option<UiaFocusInfo> {
-    if GetForegroundWindow() != target_hwnd {
-        return None;
-    }
-    let inited = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-    let result = (|| {
-        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-        let el = uia.GetFocusedElement().ok()?;
-        let pid = el.CurrentProcessId().ok()?;
-        let control_type = el.CurrentControlType().ok()?.0;
-        if GetForegroundWindow() != target_hwnd {
-            return None;
-        }
-        let vp = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId);
-        let (has_value_pattern, value_read_only) = match vp {
-            Ok(p) => (true, p.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true)),
-            Err(_) => (false, true),
-        };
-        Some(UiaFocusInfo { pid, control_type, has_value_pattern, value_read_only })
-    })();
-    if inited {
-        CoUninitialize();
-    }
-    result
-}
-
-fn has_text_focus_now(hwnd: HWND, target_pid: u32) -> bool {
-    let mut pid = 0u32;
-    let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    if tid == 0 || pid != target_pid {
-        return false;
-    }
-    let mut gti = GUITHREADINFO {
-        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-        ..Default::default()
-    };
-    if unsafe { GetGUIThreadInfo(tid, &mut gti) }.is_err() {
-        return false;
-    }
-    let has_caret = !gti.hwndCaret.0.is_null();
-    let edit_class = is_native_edit_class(&class_name_of(gti.hwndFocus));
-    if has_caret || edit_class {
-        return is_text_input_focus(has_caret, edit_class, None, target_pid);
-    }
-    let uia = query_uia_focus(hwnd, 150);
-    is_text_input_focus(false, false, uia.as_ref(), target_pid)
-}
-
 /// Restore focus to the captured target, verify it actually became foreground,
 /// then send one paste sequence in a single SendInput call: Ctrl+V for append,
-/// Ctrl+A followed by Ctrl+V for `PasteMode::Replace`. Replace is downgraded to
-/// plain Ctrl+V when the focused control is not a text input (e.g. a folder file
-/// list), so Ctrl+A never selects all files. Never sends keys when focus or
-/// integrity checks fail.
-pub fn send_paste(target: PasteTarget, mode: PasteMode) -> Result<PasteOutcome, String> {
+/// Ctrl+A followed by Ctrl+V for `PasteMode::Replace` (unconditional — the user's
+/// key choice decides whether to overwrite). Returns the number of injected key
+/// events. Never sends keys when focus or integrity checks fail.
+pub fn send_paste(target: PasteTarget, mode: PasteMode) -> Result<u32, String> {
     if target.elevated_block {
         return Err("目标窗口权限更高（UIPI），已保留剪贴板".to_string());
     }
@@ -402,20 +277,14 @@ pub fn send_paste(target: PasteTarget, mode: PasteMode) -> Result<PasteOutcome, 
         if !confirmed {
             return Err("未能确认目标窗口焦点，已保留剪贴板".to_string());
         }
-        let mut actual = mode;
-        let mut downgraded = false;
-        if mode == PasteMode::Replace && !has_text_focus_now(hwnd, target.pid) {
-            actual = PasteMode::Append;
-            downgraded = true;
-        }
         if GetForegroundWindow() != hwnd {
             return Err("焦点在粘贴前发生变化，已保留剪贴板".to_string());
         }
-        let inputs = paste_inputs(actual);
+        let inputs = paste_inputs(mode);
         let expected = inputs.len();
         let sent = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
         if sent as usize == expected {
-            Ok(PasteOutcome { sent, actual, downgraded })
+            Ok(sent as u32)
         } else {
             Err(format!("SendInput 仅插入 {sent}/{expected} 个事件，已保留剪贴板"))
         }
@@ -448,38 +317,6 @@ mod tests {
     fn paste_input_count_matches_mode() {
         assert_eq!(paste_inputs(PasteMode::Append).len(), 4);
         assert_eq!(paste_inputs(PasteMode::Replace).len(), 6);
-    }
-
-    fn uia_edit(pid: i32, read_only: bool) -> UiaFocusInfo {
-        UiaFocusInfo { pid, control_type: UIA_EditControlTypeId.0, has_value_pattern: true, value_read_only: read_only }
-    }
-
-    #[test]
-    fn text_focus_rule_allows_caret_and_editable_edit_but_not_file_lists() {
-        let pid = 4242u32;
-        // Native edit with caret (incl. Chrome-with-caret never happens, native Edit does).
-        assert!(is_text_input_focus(true, false, None, pid));
-        assert!(is_text_input_focus(false, true, None, pid));
-        assert!(is_native_edit_class("Edit") && is_native_edit_class("RichEdit50W"));
-        assert!(!is_native_edit_class("DirectUIHWND") && !is_native_edit_class("Chrome_WidgetWin_1"));
-
-        // Browser / Electron text field (no native caret, UIA Edit + writable ValuePattern).
-        assert!(is_text_input_focus(false, false, Some(&uia_edit(4242, false)), pid));
-        // Read-only text field: don't Ctrl+A (its text can't be replaced anyway).
-        assert!(!is_text_input_focus(false, false, Some(&uia_edit(4242, true)), pid));
-        // Element belonging to another process (focus jumped away) is rejected.
-        assert!(!is_text_input_focus(false, false, Some(&uia_edit(9999, false)), pid));
-
-        // Explorer file list ("此文件夹为空。" Text item with ValuePattern, or ListItem): no Ctrl+A.
-        for ct in [50020, 50007, 50008, 50033] {
-            let info = UiaFocusInfo { pid: 4242, control_type: ct, has_value_pattern: true, value_read_only: false };
-            assert!(!is_text_input_focus(false, false, Some(&info), pid), "controlType {ct} must not select-all");
-        }
-        // Non-editable ComboBox (50003) dropdown list: no Ctrl+A.
-        let combo = UiaFocusInfo { pid: 4242, control_type: 50003, has_value_pattern: true, value_read_only: false };
-        assert!(!is_text_input_focus(false, false, Some(&combo), pid));
-        // UIA timed out / failed -> conservative append, never select-all.
-        assert!(!is_text_input_focus(false, false, None, pid));
     }
 
     fn read_format_dword(hwnd: HWND, name: &str) -> Option<u32> {

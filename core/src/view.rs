@@ -8,7 +8,7 @@ use crate::config::MaterialPref;
 use crate::layout::logical_height;
 use crate::matcher::AppMatcher;
 use crate::slash::{filter_commands, filter_options, CommandAction, CommandDef};
-use crate::snippets::model::NodeKind;
+use crate::snippets::model::{NodeKind, PasteMode};
 use crate::snippets::search::{
     browse_level, search_nodes, SnippetFilter, SnippetHit,
 };
@@ -51,6 +51,8 @@ pub struct SnippetContext<'a> {
     /// root: the empty root start screen still lists the root's snippet entries
     /// so the restored sibling selection stays visible.
     pub root_restore: bool,
+    /// Effective `Enter` paste mode on snippet leaves (from `snippet_paste_default`).
+    pub paste_default: PasteMode,
 }
 
 /// One row of the result list. The display text and the action it triggers are
@@ -81,6 +83,10 @@ pub struct FooterView {
     pub acrylic_adjust: bool,
     /// True when the selected row is a snippet row (footer shows snippet hints).
     pub snippet_selected: bool,
+    /// True only when the selected snippet row is a leaf (Normal/Secret, not Branch).
+    pub snippet_leaf_selected: bool,
+    /// True when `snippet_paste_default` is `"replace"` (Enter replaces, Ctrl+Enter appends).
+    pub snippet_enter_replace: bool,
     /// In-window editor form mode (footer shows form key hints).
     pub form_mode: bool,
     /// Editing one form field inside the top input.
@@ -156,6 +162,7 @@ fn snippet_view(
     hits: Vec<SnippetHit>,
     empty_note: Option<String>,
     in_slash: bool,
+    paste_default: PasteMode,
 ) -> ViewState {
     let count = hits.len();
     let mut sel = p.selected;
@@ -164,6 +171,9 @@ fn snippet_view(
     } else if sel < 0 || sel as usize >= count {
         sel = (count as i32 - 1).max(0);
     }
+    let sel_leaf = hits
+        .get(sel.max(0) as usize)
+        .is_some_and(|h| h.kind != NodeKind::Branch);
     let mut rows: Vec<ViewRow> = hits
         .iter()
         .enumerate()
@@ -196,6 +206,8 @@ fn snippet_view(
             browsing: false,
             acrylic_adjust: false,
             snippet_selected: count > 0,
+            snippet_leaf_selected: count > 0 && sel_leaf,
+            snippet_enter_replace: paste_default == PasteMode::Replace,
             form_mode: false,
             form_editing: false,
         },
@@ -216,6 +228,12 @@ impl ViewState {
             }
         }
         self.footer.has_valid_selection = self.row_count > 0 && i >= 0 && (i as usize) < self.row_count;
+        let selected_action = if i >= 0 { self.rows.get(i as usize).map(|r| &r.action) } else { None };
+        self.footer.snippet_selected = matches!(selected_action, Some(ViewAction::Snippet(_)));
+        self.footer.snippet_leaf_selected = matches!(
+            selected_action,
+            Some(ViewAction::Snippet(s)) if s.kind != NodeKind::Branch
+        );
         self.preview_target = if self.active_cmd.is_some() && i >= 0 {
             self.rows.get(i as usize).and_then(|r| match &r.action {
                 ViewAction::Option(v) => Some(v.clone()),
@@ -296,7 +314,7 @@ fn snippet_level_view(
     } else {
         None
     };
-    snippet_view(p, hits, note, in_slash)
+    snippet_view(p, hits, note, in_slash, ctx.paste_default)
 }
 
 pub fn derive_view(p: &ViewParams<'_>) -> ViewState {
@@ -324,7 +342,7 @@ pub fn derive_view(p: &ViewParams<'_>) -> ViewState {
             .take(p.max_rows)
             .collect();
             let note = if hits.is_empty() { Some("无匹配片段 · 试试拼音、ID 或路径".to_string()) } else { None };
-            return snippet_view(p, hits, note, true);
+            return snippet_view(p, hits, note, true, ctx.paste_default);
         }
         if !p.query.starts_with('/') {
             if !ctx.path.is_empty() && ctx.book.branch_at(ctx.path).is_some() {
@@ -343,6 +361,7 @@ pub fn derive_view(p: &ViewParams<'_>) -> ViewState {
             Vec::new(),
             Some("片段库未启用 · 在 settings.json 设置 snippets_enabled 为 true".to_string()),
             true,
+            PasteMode::default(),
         );
     }
 
@@ -569,6 +588,14 @@ pub fn derive_view(p: &ViewParams<'_>) -> ViewState {
     };
 
     let acrylic_adjust = preview_target.as_ref().and_then(|a| a.material_pref()) == Some(MaterialPref::Acrylic);
+    let sel_snip_kind = if selected >= 0 {
+        rows.get(selected as usize).and_then(|r| match &r.action {
+            ViewAction::Snippet(s) => Some(s.kind),
+            _ => None,
+        })
+    } else {
+        None
+    };
     let footer = FooterView {
         show_list,
         no_hits,
@@ -577,10 +604,9 @@ pub fn derive_view(p: &ViewParams<'_>) -> ViewState {
         has_valid_selection: row_count > 0 && selected >= 0 && (selected as usize) < row_count,
         browsing: p.browsing,
         acrylic_adjust,
-        snippet_selected: selected >= 0
-            && rows
-                .get(selected as usize)
-                .is_some_and(|r| matches!(r.action, ViewAction::Snippet(_))),
+        snippet_selected: sel_snip_kind.is_some(),
+        snippet_leaf_selected: matches!(sel_snip_kind, Some(k) if k != NodeKind::Branch),
+        snippet_enter_replace: p.snippets.is_some_and(|c| c.paste_default == PasteMode::Replace),
         form_mode: false,
         form_editing: false,
     };
@@ -1123,7 +1149,7 @@ mod tests {
         let commands = build_commands();
         let book = book_with_sample();
         let path: Vec<String> = Vec::new();
-        let ctx = SnippetContext { book: &book, path: &path, filter: SnippetFilter::All, now_ms: 1000, root_restore: false };
+        let ctx = SnippetContext { book: &book, path: &path, filter: SnippetFilter::All, now_ms: 1000, root_restore: false, paste_default: PasteMode::Append };
 
         // Empty root keeps the original empty start screen (no snippet roots).
         let state = derive_view(&params(&m, &commands, Some(&ctx), "", 0));
@@ -1158,7 +1184,7 @@ mod tests {
         assert_eq!(vault.rows[0].name, "常州二院");
 
         // Session restore on the root still lists the root entries.
-        let restore_ctx = SnippetContext { book: &book, path: &path, filter: SnippetFilter::All, now_ms: 1000, root_restore: true };
+        let restore_ctx = SnippetContext { book: &book, path: &path, filter: SnippetFilter::All, now_ms: 1000, root_restore: true, paste_default: PasteMode::Append };
         let restored = derive_view(&params(&m, &commands, Some(&restore_ctx), "", 0));
         assert!(restored.show_list);
         assert_eq!(restored.row_count, 2);
@@ -1166,13 +1192,13 @@ mod tests {
 
         // Entered branch with empty input still shows its children.
         let deep = vec!["常州二院".into(), "堡垒机".into()];
-        let deep_ctx = SnippetContext { book: &book, path: &deep, filter: SnippetFilter::All, now_ms: 1000, root_restore: false };
+        let deep_ctx = SnippetContext { book: &book, path: &deep, filter: SnippetFilter::All, now_ms: 1000, root_restore: false, paste_default: PasteMode::Append };
         let level = derive_view(&params(&m, &commands, Some(&deep_ctx), "", 0));
         assert_eq!(level.rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), vec!["地址", "密码", "账号"]);
 
         // Empty library with root restore still falls back to the empty start screen.
         let empty_book = Book::from_doc(StoredDoc::default(), &crate::snippets::storage::XorTestSealer { key: 1, fail: false }, &mut LoadReport::default());
-        let empty_ctx = SnippetContext { book: &empty_book, path: &[], filter: SnippetFilter::All, now_ms: 1, root_restore: true };
+        let empty_ctx = SnippetContext { book: &empty_book, path: &[], filter: SnippetFilter::All, now_ms: 1, root_restore: true, paste_default: PasteMode::Append };
         let state = derive_view(&params(&m, &commands, Some(&empty_ctx), "", 0));
         assert!(!state.show_list);
         assert!(state.rows.is_empty());
@@ -1184,7 +1210,7 @@ mod tests {
         let commands = build_commands();
         let book = book_with_sample();
         let path = vec!["常州二院".into(), "堡垒机".into()];
-        let ctx = SnippetContext { book: &book, path: &path, filter: SnippetFilter::All, now_ms: 1000, root_restore: false };
+        let ctx = SnippetContext { book: &book, path: &path, filter: SnippetFilter::All, now_ms: 1000, root_restore: false, paste_default: PasteMode::Append };
         let state = derive_view(&params(&m, &commands, Some(&ctx), "", 0));
         let names: Vec<&str> = state.rows.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, vec!["地址", "密码", "账号"]);
@@ -1196,7 +1222,7 @@ mod tests {
         assert_eq!(state.rows[0].name, "密码");
         // Global search from root: full path initials hits password with breadcrumb.
         let root_path: Vec<String> = Vec::new();
-        let root_ctx = SnippetContext { book: &book, path: &root_path, filter: SnippetFilter::All, now_ms: 1000, root_restore: false };
+        let root_ctx = SnippetContext { book: &book, path: &root_path, filter: SnippetFilter::All, now_ms: 1000, root_restore: false, paste_default: PasteMode::Append };
         let state = derive_view(&params(&m, &commands, Some(&root_ctx), "czeybljmm", 0));
         assert_eq!(state.rows[0].name, "密码");
         assert_eq!(state.rows[0].sub.as_deref(), Some("常州二院 › 堡垒机"));
@@ -1211,7 +1237,7 @@ mod tests {
         let commands = build_commands();
         let book = book_with_sample();
         let path: Vec<String> = Vec::new();
-        let ctx = SnippetContext { book: &book, path: &path, filter: SnippetFilter::All, now_ms: 1000, root_restore: false };
+        let ctx = SnippetContext { book: &book, path: &path, filter: SnippetFilter::All, now_ms: 1000, root_restore: false, paste_default: PasteMode::Append };
         let state = derive_view(&params(&m, &commands, Some(&ctx), "HOSP001", 0));
         assert_eq!(state.rows[0].name, "常州二院");
         assert!(matches!(&state.rows[0].action, ViewAction::Snippet(s) if s.path == vec!["常州二院"]));
@@ -1230,7 +1256,7 @@ mod tests {
         let commands = build_commands();
         let book = book_with_sample();
         let path: Vec<String> = Vec::new();
-        let ctx = SnippetContext { book: &book, path: &path, filter: SnippetFilter::All, now_ms: 1000, root_restore: false };
+        let ctx = SnippetContext { book: &book, path: &path, filter: SnippetFilter::All, now_ms: 1000, root_restore: false, paste_default: PasteMode::Append };
         let all = derive_view(&params(&m, &commands, Some(&ctx), "/snip", 0));
         assert_eq!(all.row_count, 2);
         assert!(all.footer.in_slash && all.footer.snippet_selected);
@@ -1240,7 +1266,7 @@ mod tests {
         assert_eq!(vault.rows[0].name, "常州二院");
         // Entering vault-only branch keeps only sensitive-bearing children.
         let vpath = vec!["常州二院".into(), "堡垒机".into()];
-        let vctx = SnippetContext { book: &book, path: &vpath, filter: SnippetFilter::VaultOnly, now_ms: 1000, root_restore: false };
+        let vctx = SnippetContext { book: &book, path: &vpath, filter: SnippetFilter::VaultOnly, now_ms: 1000, root_restore: false, paste_default: PasteMode::Append };
         let vault_level = derive_view(&params(&m, &commands, Some(&vctx), "", 0));
         assert_eq!(vault_level.row_count, 1);
         assert_eq!(vault_level.rows[0].name, "密码");
@@ -1251,5 +1277,32 @@ mod tests {
         let miss = derive_view(&params(&m, &commands, Some(&ctx), "/vault 普通", 0));
         assert_eq!(miss.row_count, 0);
         assert!(miss.empty_note.as_deref().unwrap_or("").contains("无匹配片段"));
+    }
+
+    #[test]
+    fn snippet_footer_tracks_leaf_vs_branch_and_reversed_default() {
+        let m = matcher_with(vec![]);
+        let commands = build_commands();
+        let book = book_with_sample();
+        let root: Vec<String> = Vec::new();
+        let ctx = SnippetContext { book: &book, path: &root, filter: SnippetFilter::All, now_ms: 1, root_restore: false, paste_default: PasteMode::Append };
+        let mut state = derive_view(&params(&m, &commands, Some(&ctx), "/snip", 0));
+        assert!(state.footer.snippet_selected && !state.footer.snippet_leaf_selected);
+        assert!(!state.footer.snippet_enter_replace);
+
+        let leaf_path = vec!["常州二院".to_string(), "堡垒机".to_string()];
+        let leaf_ctx = SnippetContext { book: &book, path: &leaf_path, filter: SnippetFilter::All, now_ms: 1, root_restore: false, paste_default: PasteMode::Append };
+        state = derive_view(&params(&m, &commands, Some(&leaf_ctx), "", 0));
+        assert!(state.footer.snippet_leaf_selected && !state.footer.snippet_enter_replace);
+
+        let rev_ctx = SnippetContext { paste_default: PasteMode::Replace, ..leaf_ctx };
+        let mut rev = derive_view(&params(&m, &commands, Some(&rev_ctx), "", 0));
+        assert!(rev.footer.snippet_leaf_selected && rev.footer.snippet_enter_replace);
+        // Moving selection away keeps the config flag and updates leaf/branch flags.
+        rev.rows.push(ViewRow { idx: 99, name: "n".into(), sub: None, sub_current: false, selected: false, hover: false, avatar: None, is_note: false, action: ViewAction::None });
+        rev.row_count = rev.rows.len();
+        rev.select((rev.rows.len() - 1) as i32);
+        assert!(!rev.footer.snippet_selected && !rev.footer.snippet_leaf_selected);
+        assert!(rev.footer.snippet_enter_replace);
     }
 }
