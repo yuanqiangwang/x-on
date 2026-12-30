@@ -96,4 +96,4 @@ Windows 11，Intel Core Ultra 7 255H，200% DPI，外部轮询口径：
 
 ## 许可
 
-本项目基于 [MIT License](LICENSE) 开源。交流：[LINUX DO](https://linux.do)
+本项目基于 [MIT License](LICENSE) 开源。交流：[LINUX DO](https://linux.do/t/topic/3442403)
