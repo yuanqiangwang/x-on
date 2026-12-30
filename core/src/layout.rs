@@ -13,6 +13,8 @@ pub const LIST_TOP: f32 = 61.0;
 
 /// Bottom edge (DIP) of the input hit region; clicks/moves above it edit text.
 pub const INPUT_HIT_BOTTOM: f32 = 56.0;
+/// DWM rounded-corner radius (`DWMWCP_ROUND`) in DIP; hairline/highlight follow it.
+pub const WINDOW_CORNER_RADIUS_DIP: f32 = 8.0;
 /// Icon slot edge in DIP; physical pixel size follows `icon_px`.
 pub const ICON_SLOT_DIP: f32 = 24.0;
 pub const ICON_MIN_PX: u32 = 16;
@@ -118,6 +120,13 @@ mod tests {
         assert_eq!(window_px(120.0, lh), (800, 413));
         assert_eq!(window_px(144.0, lh), (960, 495));
         assert_eq!(window_px(192.0, lh), (1280, 660));
+    }
+
+    #[test]
+    fn window_corner_radius_scales_with_dpi() {
+        assert_eq!(px(WINDOW_CORNER_RADIUS_DIP, scale(96.0)), 8);
+        assert_eq!(px(WINDOW_CORNER_RADIUS_DIP, scale(144.0)), 12);
+        assert_eq!(px(WINDOW_CORNER_RADIUS_DIP, scale(192.0)), 16);
     }
 
     #[test]

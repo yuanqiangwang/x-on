@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+use crate::finish::{default_finish, FinishTokens};
 use crate::theme::ThemeMode;
 
 #[derive(Clone, Debug)]
@@ -13,6 +14,8 @@ pub struct Palette {
     pub emoji: &'static str,
     pub theme: ThemeMode,
     pub colors: HashMap<String, String>,
+    /// Surface finish tokens (hairline, inner highlight, noise) for this palette.
+    pub finish: FinishTokens,
 }
 
 fn map(pairs: [(&str, &str); 17]) -> HashMap<String, String> {
@@ -46,6 +49,7 @@ pub static PALETTES: LazyLock<Vec<Palette>> = LazyLock::new(|| {
                 ("shadow-1", "rgba(0, 0, 0, 0.5)"),
                 ("shadow-2", "rgba(0, 0, 0, 0.45)"),
             ]),
+            finish: default_finish(ThemeMode::Dark),
         },
         Palette {
             id: "amber",
@@ -72,6 +76,7 @@ pub static PALETTES: LazyLock<Vec<Palette>> = LazyLock::new(|| {
                 ("shadow-1", "rgba(0, 0, 0, 0.55)"),
                 ("shadow-2", "rgba(0, 0, 0, 0.5)"),
             ]),
+            finish: default_finish(ThemeMode::Dark),
         },
         Palette {
             id: "violet",
@@ -98,6 +103,7 @@ pub static PALETTES: LazyLock<Vec<Palette>> = LazyLock::new(|| {
                 ("shadow-1", "rgba(0, 0, 0, 0.5)"),
                 ("shadow-2", "rgba(0, 0, 0, 0.45)"),
             ]),
+            finish: default_finish(ThemeMode::Dark),
         },
         Palette {
             id: "paper",
@@ -124,6 +130,7 @@ pub static PALETTES: LazyLock<Vec<Palette>> = LazyLock::new(|| {
                 ("shadow-1", "rgba(30, 28, 24, 0.14)"),
                 ("shadow-2", "rgba(30, 28, 24, 0.12)"),
             ]),
+            finish: default_finish(ThemeMode::Light),
         },
         Palette {
             id: "graphite",
@@ -150,6 +157,7 @@ pub static PALETTES: LazyLock<Vec<Palette>> = LazyLock::new(|| {
                 ("shadow-1", "rgba(0, 0, 0, 0.6)"),
                 ("shadow-2", "rgba(0, 0, 0, 0.5)"),
             ]),
+            finish: default_finish(ThemeMode::Dark),
         },
     ]
 });

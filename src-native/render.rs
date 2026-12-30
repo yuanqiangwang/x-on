@@ -22,10 +22,12 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, UpdateLayeredWindow
 
 use crate::edit::{floor_boundary, EditBuffer};
 use crate::text::{FontId, HAlign, TextSystem};
+use xon_core::finish::{default_finish, FinishTokens};
 use xon_core::layout::{
-    footer_text_y, px, row_rect, ICON_SLOT_DIP, INPUT_RIGHT, INPUT_X, LIST_TOP, ROW_H, WIN_W,
+    footer_text_y, px, row_rect, ICON_SLOT_DIP, INPUT_RIGHT, INPUT_X, LIST_TOP, ROW_H,
+    WINDOW_CORNER_RADIUS_DIP, WIN_W,
 };
-use xon_core::theme::ResolvedColors;
+use xon_core::theme::{ResolvedColors, ThemeMode};
 use xon_core::view::{AvatarSpec, FooterView, ViewRow};
 
 /// Optional selection-transition state: the previously selected row fading out while
@@ -62,6 +64,9 @@ pub struct Renderer {
     ulw_h: i32,
     acrylic: bool,
     dark_theme: bool,
+    finish: FinishTokens,
+    noise_tile: PremulBuf,
+    noise_dirty: bool,
     acrylic_opacity_preview: Option<f32>,
     acrylic_opacity_config: Option<f32>,
     solid_buf: PremulBuf,
@@ -81,6 +86,7 @@ impl Drop for Renderer {
             self.solid_buf.release();
             self.shape_buf.release();
             self.mask_buf.release();
+            self.noise_tile.release();
             self.overlay_target = None;
             self.clear_bitmaps();
             if !self.bmp_dc.0.is_null() {
@@ -336,6 +342,107 @@ pub(crate) fn pen_for(color: COLORREF, width_px: f32) -> HPEN {
     unsafe { CreatePen(PS_SOLID, (width_px.round() as i32).max(1), color) }
 }
 
+/// Hairline / highlight physical thickness: 1px at 100%, scales with DPI (min 1px).
+pub(crate) fn edge_thickness_px(dpi: f32) -> i32 {
+    (dpi / 96.0).round().max(1.0) as i32
+}
+
+fn point_in_round_rect_box(x: f32, y: f32, l: f32, t: f32, r: f32, b: f32, radius: f32) -> bool {
+    if x < l || x > r || y < t || y > b {
+        return false;
+    }
+    if radius <= 0.0 {
+        return true;
+    }
+    let cx = if x < l + radius {
+        l + radius
+    } else if x > r - radius {
+        r - radius
+    } else {
+        return true;
+    };
+    let cy = if y < t + radius {
+        t + radius
+    } else if y > b - radius {
+        b - radius
+    } else {
+        return true;
+    };
+    let dx = x - cx;
+    let dy = y - cy;
+    dx * dx + dy * dy <= radius * radius
+}
+
+/// Coverage (0..1) of one physical pixel inside the inner-edge hairline ring:
+/// inside the DWM outer rounded rect and outside the inset inner rounded rect.
+pub(crate) fn hairline_ring_coverage(
+    sx: f32,
+    sy: f32,
+    pw: f32,
+    ph: f32,
+    radius: f32,
+    inset: f32,
+) -> f32 {
+    let mut hits = 0u32;
+    for yy in 0..4 {
+        for xx in 0..4 {
+            let x = sx + (xx as f32 + 0.5) / 4.0;
+            let y = sy + (yy as f32 + 0.5) / 4.0;
+            let outer = point_in_round_rect_box(x, y, 0.0, 0.0, pw, ph, radius);
+            let inner = point_in_round_rect_box(
+                x,
+                y,
+                inset,
+                inset,
+                pw - inset,
+                ph - inset,
+                (radius - inset).max(0.0),
+            );
+            if outer && !inner {
+                hits += 1;
+            }
+        }
+    }
+    hits as f32 / 16.0
+}
+
+/// Horizontal fade of the top inner highlight: smoothstep from 0 at each end to 1
+/// in the middle, fading over `fade_ratio` of the total span per side.
+pub(crate) fn highlight_fade_factor(x_center: f32, width: f32, fade_ratio: f32) -> f32 {
+    if width <= 0.0 {
+        return 0.0;
+    }
+    let fade_px = width * fade_ratio.clamp(0.0, 0.5);
+    if fade_px <= 0.0 {
+        return 1.0;
+    }
+    let d = (x_center.min(width - x_center) / fade_px).clamp(0.0, 1.0);
+    d * d * (3.0 - 2.0 * d)
+}
+
+/// Deterministic premultiplied two-tone grain tile (little-endian `0xAARRGGBB`).
+/// Per-pixel alpha is uniform on `0..2*a_mean` (mean = token alpha); half light, half dark
+/// speckles so tiling is statistically seamless and anchored to window origin (no shimmer).
+pub(crate) fn generate_noise_pixels(tokens: &FinishTokens, acrylic: bool, n: i32) -> Vec<u32> {
+    let light = tokens.noise_light(acrylic);
+    let dark = tokens.noise_dark(acrylic);
+    let mut out = vec![0u32; (n.max(0) as usize) * (n.max(0) as usize)];
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    for p in &mut out {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let r = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        let mag = (r >> 32) as f32 / u32::MAX as f32;
+        let base_col = if r & 1 == 0 { light } else { dark };
+        let mut col = base_col;
+        // Mean alpha = base_col[3] (alpha uniform in 0..2a); keep RGB channels straight.
+        col[3] = (base_col[3] * 2.0 * mag).clamp(0.0, 1.0);
+        *p = premul_u32(col, 1.0);
+    }
+    out
+}
+
 
 impl Renderer {
     pub fn new(
@@ -365,6 +472,9 @@ impl Renderer {
                 ulw_h: 0,
                 acrylic: false,
                 dark_theme: true,
+                finish: default_finish(ThemeMode::Dark),
+                noise_tile: PremulBuf::new(),
+                noise_dirty: true,
                 acrylic_opacity_preview: None,
                 acrylic_opacity_config: None,
                 solid_buf: PremulBuf::new(),
@@ -403,8 +513,18 @@ impl Renderer {
 
 
     pub fn set_material_mode(&mut self, acrylic: bool, dark_theme: bool) {
+        if self.acrylic != acrylic || self.dark_theme != dark_theme {
+            self.noise_dirty = true;
+        }
         self.acrylic = acrylic;
         self.dark_theme = dark_theme;
+    }
+
+    pub fn set_finish(&mut self, finish: FinishTokens) {
+        if self.finish != finish {
+            self.finish = finish;
+            self.noise_dirty = true;
+        }
     }
 
     /// Live preview opacity (←/→ on the Acrylic row) and committed config opacity
@@ -642,6 +762,12 @@ impl Renderer {
     }
 
     /// Release the offscreen bitmap target while hidden to keep idle commit low.
+    /// Last presented premultiplied frame (test/review capture only).
+    #[cfg(test)]
+    pub(crate) fn ulw_frame(&self) -> &[u32] {
+        unsafe { std::slice::from_raw_parts(self.ulw_bits as *const u32, (self.ulw_w * self.ulw_h) as usize) }
+    }
+
     pub fn release_buffer(&mut self) {
         self.target = None;
         self.overlay_target = None;
@@ -650,6 +776,10 @@ impl Renderer {
         self.solid_buf.release();
         self.shape_buf.release();
         self.mask_buf.release();
+        // Drop the noise tile while hidden too (idle memory stays at pre-finish levels);
+        // it is deterministically regenerated on the next frame's background pass.
+        self.noise_tile.release();
+        self.noise_dirty = true;
         unsafe { self.release_ulw() };
     }
 
@@ -1092,6 +1222,120 @@ impl Renderer {
         }
     }
 
+    /// Background-only noise pass: tile a small premultiplied grain bitmap over the
+    /// background fill/tint. Called BEFORE any text, row highlight or icon drawing.
+    fn draw_noise_layer(&mut self, mdc: HDC, pw: i32, ph: i32) {
+        if !self.finish.noise_active(self.acrylic) {
+            return;
+        }
+        let ts = self.finish.noise_tile_px.clamp(32, 1024);
+        let need_rebuild = self.noise_dirty
+            || self.noise_tile.bmp.0.is_null()
+            || self.noise_tile.w != ts
+            || self.noise_tile.h != ts;
+        if need_rebuild {
+            if !self.noise_tile.ensure(ts, ts) {
+                return;
+            }
+            let px = generate_noise_pixels(&self.finish, self.acrylic, ts);
+            unsafe {
+                std::ptr::copy_nonoverlapping(px.as_ptr(), self.noise_tile.bits as *mut u32, px.len());
+            }
+            self.noise_dirty = false;
+        }
+        let tw = self.noise_tile.w;
+        let th = self.noise_tile.h;
+        let mut y = 0;
+        while y < ph {
+            let h = (ph - y).min(th);
+            let mut x = 0;
+            while x < pw {
+                let w = (pw - x).min(tw);
+                unsafe {
+                    let _ = AlphaBlend(
+                        mdc,
+                        x,
+                        y,
+                        w,
+                        h,
+                        self.noise_tile.dc,
+                        0,
+                        0,
+                        w,
+                        h,
+                        BLENDFUNCTION {
+                            BlendOp: AC_SRC_OVER as u8,
+                            BlendFlags: 0,
+                            SourceConstantAlpha: 255,
+                            AlphaFormat: AC_SRC_ALPHA as u8,
+                        },
+                    );
+                }
+                x += tw;
+            }
+            y += th;
+        }
+    }
+
+    /// Edge finish pass (hairline ring + top inner highlight), drawn last so later
+    /// opaque input cover strips never paint over them. Neither reaches text/icons.
+    fn draw_edge_finish(&mut self, mdc: HDC, pw: i32, ph: i32) {
+        let scale = self.dpi / 96.0;
+        let t = edge_thickness_px(self.dpi);
+        let max_r = (pw.min(ph) / 2).max(0);
+        let radius = px(WINDOW_CORNER_RADIUS_DIP, scale).clamp(0, max_r);
+        let hc = self.finish.hairline(self.acrylic);
+        if hc[3] > 0.0 {
+            if pw - 2 * radius > 0 {
+                let bt = t.min(ph);
+                let bb = (ph - t).max(0);
+                self.fill_premul_rect(mdc, RECT { left: radius, top: 0, right: pw - radius, bottom: bt }, hc);
+                self.fill_premul_rect(mdc, RECT { left: radius, top: bb, right: pw - radius, bottom: ph }, hc);
+            }
+            if ph - 2 * radius > 0 {
+                let lr = t.min(pw);
+                let rr = (pw - t).max(0);
+                self.fill_premul_rect(mdc, RECT { left: 0, top: radius, right: lr, bottom: ph - radius }, hc);
+                self.fill_premul_rect(mdc, RECT { left: rr, top: radius, right: pw, bottom: ph - radius }, hc);
+            }
+            if radius > 0 && radius * 2 <= pw && radius * 2 <= ph && self.shape_buf.ensure(radius, radius) {
+                let corners = [(0, 0), (pw - radius, 0), (0, ph - radius), (pw - radius, ph - radius)];
+                for (cx, cy) in corners {
+                    for by in 0..radius {
+                        for bx in 0..radius {
+                            let cov = hairline_ring_coverage(
+                                (cx + bx) as f32,
+                                (cy + by) as f32,
+                                pw as f32,
+                                ph as f32,
+                                radius as f32,
+                                t as f32,
+                            );
+                            self.shape_buf.write_px(bx, by, premul_u32(hc, cov));
+                        }
+                    }
+                    self.shape_buf.blend_to(mdc, cx, cy, radius, radius, 255);
+                }
+            }
+        }
+        let hl = self.finish.highlight(self.acrylic);
+        if hl[3] > 0.0 {
+            let x0 = radius;
+            let w = pw - 2 * radius;
+            let y0 = t;
+            if w > 0 && y0 + t <= ph && self.shape_buf.ensure(w, t) {
+                let fade = self.finish.highlight_fade_ratio;
+                for x in 0..w {
+                    let v = premul_u32(hl, highlight_fade_factor(x as f32 + 0.5, w as f32, fade));
+                    for y in 0..t {
+                        self.shape_buf.write_px(x, y, v);
+                    }
+                }
+                self.shape_buf.blend_to(mdc, x0, y0, w, t, 255);
+            }
+        }
+    }
+
     pub fn render(
         &mut self,
         hwnd: HWND,
@@ -1142,6 +1386,8 @@ impl Renderer {
                 FillRect(mdc, &full, bg_brush);
                 let _ = DeleteObject(HGDIOBJ(bg_brush.0));
             }
+            // Grain is composited over the background layer only (never over text/icons).
+            self.draw_noise_layer(mdc, pw, ph);
             let _ = SetBkMode(mdc, TRANSPARENT);
             let _ = SetStretchBltMode(mdc, HALFTONE);
 
@@ -1493,6 +1739,7 @@ impl Renderer {
             }
 
             self.draw_footer(&target, footer, rows_for_footer);
+            self.draw_edge_finish(mdc, pw, ph);
 
             self.present_ulw(hwnd, mdc, pw, ph, present)?;
         }
@@ -1605,6 +1852,7 @@ mod tests {
             colors.bg = [7.0/255.0, 16.0/255.0, 24.0/255.0, 1.0];
             let mut r = Renderer::new(hwnd, 96.0, "Microsoft YaHei", colors).expect("renderer");
             r.set_material_mode(true, true);
+            r.set_finish(FinishTokens::off());
             let edit = crate::edit::EditBuffer::new();
             let footer = xon_core::view::FooterView::default();
             r.render(hwnd, &edit, &[], false, &footer, &HashMap::new(), None, &|_| 255, PresentParams { window_alpha: 255, dst_pos: None }).unwrap();
@@ -1769,6 +2017,178 @@ mod tests {
             }
             let _ = DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn finish_helpers_fade_and_ring_symmetry() {
+        // Thickness is 1 physical px at 100%/125%, scales at 150%/200%.
+        assert_eq!(edge_thickness_px(96.0), 1);
+        assert_eq!(edge_thickness_px(120.0), 1);
+        assert_eq!(edge_thickness_px(144.0), 2);
+        assert_eq!(edge_thickness_px(192.0), 2);
+        let w = 600.0;
+        assert!((highlight_fade_factor(w * 0.5, w, 0.28) - 1.0).abs() < 1e-6);
+        assert!(highlight_fade_factor(1.0, w, 0.28) < 0.001);
+        for x in [1.0f32, 20.0, 50.0, 100.0] {
+            let a = highlight_fade_factor(x, w, 0.28);
+            let b = highlight_fade_factor(w - x, w, 0.28);
+            assert!((a - b).abs() < 1e-6, "fade must be symmetric");
+        }
+        assert!(highlight_fade_factor(20.0, w, 0.28) < highlight_fade_factor(50.0, w, 0.28));
+
+        // Ring coverage is symmetric across vertical/horizontal center lines.
+        let (pw, ph, r, t) = (640.0f32, 292.0f32, 8.0f32, 1.0f32);
+        for &(x, y) in &[(0.0f32, 0.0f32), (2.0, 1.0), (0.0, 20.0), (3.0, 3.0), (5.0, 0.0)] {
+            let c1 = hairline_ring_coverage(x, y, pw, ph, r, t);
+            let c2 = hairline_ring_coverage(pw - 1.0 - x, y, pw, ph, r, t);
+            let c3 = hairline_ring_coverage(x, ph - 1.0 - y, pw, ph, r, t);
+            assert!((c1 - c2).abs() < 1e-6 && (c1 - c3).abs() < 1e-6, "coverage symmetry at ({x},{y})");
+            assert!((0.0..=1.0).contains(&c1));
+        }
+        // Straight edge pixel fully covered; inner pixel outside ring is 0.
+        assert_eq!(hairline_ring_coverage(100.0, 0.0, pw, ph, r, t), 1.0);
+        assert_eq!(hairline_ring_coverage(100.0, 1.0, pw, ph, r, t), 0.0);
+    }
+
+    #[test]
+    fn noise_tile_deterministic_premul_mean_and_no_seam() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for acrylic in [false, true] {
+                let t = default_finish(mode);
+                let a = generate_noise_pixels(&t, acrylic, t.noise_tile_px);
+                let b = generate_noise_pixels(&t, acrylic, t.noise_tile_px);
+                assert_eq!(a, b, "noise tile must be deterministic");
+                let n = t.noise_tile_px as usize;
+                let mut sum_alpha = 0u64;
+                for p in &a {
+                    let al = p >> 24;
+                    sum_alpha += al as u64;
+                    for sh in [0, 8, 16] {
+                        assert!(((p >> sh) & 0xff) <= al, "premul channel > alpha");
+                    }
+                }
+                let mean = sum_alpha as f32 / a.len() as f32 / 255.0;
+                let expected = t.noise_light(acrylic)[3];
+                assert!((mean - expected).abs() < expected * 0.08, "mean alpha {mean} vs {expected}");
+                // Wrap seam mean |delta| comparable to interior neighbor mean |delta|.
+                let alpha_ch = |p: u32| (p >> 24) as i32;
+                let mut seam = 0i64;
+                let mut inner = 0i64;
+                for y in 0..n {
+                    seam += (alpha_ch(a[y * n + n - 1]) - alpha_ch(a[y * n])).abs() as i64;
+                    inner += (alpha_ch(a[y * n + 3]) - alpha_ch(a[y * n + 4])).abs() as i64;
+                }
+                let sr = seam as f32 / n as f32;
+                let ir = inner as f32 / n as f32;
+                assert!(sr < ir * 2.5 + 1.0, "seam delta {sr} vs interior {ir}");
+            }
+        }
+    }
+
+    #[test]
+    fn finish_renders_hairline_highlight_and_noise_without_touching_glyphs() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SetWindowPos, WS_EX_LAYERED, WS_POPUP, SWP_NOZORDER,
+        };
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED, windows::core::w!("STATIC"), windows::core::w!("xon_test_finish"),
+                WS_POPUP, 50, 50, 640, 292, None, None, None, None,
+            ).unwrap();
+            let _ = SetWindowPos(hwnd, None, 50, 50, 640, 292, SWP_NOZORDER);
+
+            let (pw, ph) = (640i32, 292i32);
+            let read_ulw = |r: &Renderer| std::slice::from_raw_parts(r.ulw_bits as *const u32, (pw * ph) as usize).to_vec();
+            let rgb = |p: u32| ((p >> 16) & 0xff) as i32 + ((p >> 8) & 0xff) as i32 + (p & 0xff) as i32;
+
+            for (mode, dark) in [(ThemeMode::Dark, true), (ThemeMode::Light, false)] {
+                for acrylic in [false, true] {
+                    let app = xon_core::theme::ThemeAppearance { theme: mode, colors: Default::default() };
+                    let colors = xon_core::theme::resolved_colors(&app);
+                    let mut r = Renderer::new(hwnd, 96.0, "Microsoft YaHei", colors).expect("renderer");
+                    r.set_material_mode(acrylic, dark);
+                    let edit = crate::edit::EditBuffer::new();
+                    let footer = xon_core::view::FooterView { show_list: true, ..Default::default() };
+                    let rows = review_rows();
+                    let pp = PresentParams { window_alpha: 255, dst_pos: None };
+
+                    r.set_finish(FinishTokens::off());
+                    r.render(hwnd, &edit, &rows, true, &footer, &HashMap::new(), None, &|_| 255, pp).unwrap();
+                    let off = read_ulw(&r);
+
+                    let tokens = xon_core::finish::resolve_finish(&app, xon_core::finish::FinishTier::Balanced);
+                    // Full composition (hairline + highlight + noise).
+                    r.set_finish(tokens);
+                    r.render(hwnd, &edit, &rows, true, &footer, &HashMap::new(), None, &|_| 255, pp).unwrap();
+                    let on = read_ulw(&r);
+
+                    // Edge-only composition (noise off) isolates hairline/highlight from grain.
+                    let mut edge_only = tokens;
+                    edge_only.noise_light_alpha = 0.0;
+                    edge_only.noise_light_alpha_acrylic = 0.0;
+                    edge_only.noise_dark_alpha = 0.0;
+                    edge_only.noise_dark_alpha_acrylic = 0.0;
+                    r.set_finish(edge_only);
+                    r.render(hwnd, &edit, &rows, true, &footer, &HashMap::new(), None, &|_| 255, pp).unwrap();
+                    let edge = read_ulw(&r);
+
+                    // Hairline on left straight segment (x=0, y=150): brighter dark theme, darker light theme.
+                    let edge_delta = rgb(edge[150 * pw as usize]) - rgb(off[150 * pw as usize]);
+                    if dark { assert!(edge_delta > 5, "dark hairline must brighten: {edge_delta}"); }
+                    else { assert!(edge_delta < -5, "light hairline must darken: {edge_delta}"); }
+
+                    // Top inner highlight: center brighter than baseline; end fades to baseline.
+                    let t = edge_thickness_px(96.0) as usize;
+                    let hl_mid = rgb(edge[t * pw as usize + pw as usize / 2]);
+                    let hl_base = rgb(off[t * pw as usize + pw as usize / 2]);
+                    let hl_end = rgb(edge[t * pw as usize + 10]);
+                    let off_end = rgb(off[t * pw as usize + 10]);
+                    assert!(hl_mid > hl_base, "highlight center must brighten ({hl_mid} vs {hl_base})");
+                    assert!((hl_end - off_end).abs() <= 2, "highlight ends must fade to baseline ({hl_end} vs {off_end})");
+
+                    // Background noise changes plain background pixels (y 47..50 above divider).
+                    let plain_sum = |px: &[u32]| -> i32 {
+                        (47..50).flat_map(|y| (200..400).map(move |x| rgb(px[y * pw as usize + x]))).sum()
+                    };
+                    assert_ne!(plain_sum(&on), plain_sum(&off), "noise should modify background layer");
+
+                    // Glyph interiors on acrylic stay fully opaque; noise never overlays text.
+                    if acrylic {
+                        let max_a = on.iter().map(|p| p >> 24).max().unwrap_or(0);
+                        assert_eq!(max_a, 255);
+                        let expected_bg_a = (acrylic_bg_alpha(dark, None, None) * 255.0).round() as u32;
+                        // A plain background pixel's alpha is tint alpha plus tiny noise grain (never below).
+                        let bg_a = on[48 * pw as usize + 300] >> 24;
+                        assert!(bg_a >= expected_bg_a && bg_a <= expected_bg_a + 12, "acrylic bg alpha {bg_a} vs tint {expected_bg_a}");
+                    } else {
+                        assert!(on.iter().all(|p| p >> 24 == 255), "opaque pixels must all be alpha 255");
+                    }
+                }
+            }
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    /// Deterministic 5-row scene (query + subtitles + avatars + first row selected) shared by tests/review capture.
+    fn review_rows() -> Vec<ViewRow> {
+        let items = [
+            ("微信", "WeChat · 社交通讯", "微"),
+            ("企业微信", "WeCom · 企业办公", "企"),
+            ("微信小程序开发者工具", "WeChat DevTools", "开"),
+            ("微信输入法", "WeType · 输入法", "输"),
+            ("微信读书", "WeRead · 阅读", "读"),
+        ];
+        items.iter().enumerate().map(|(i, (name, sub, ch))| ViewRow {
+            idx: i,
+            name: name.to_string(),
+            sub: Some(sub.to_string()),
+            sub_current: false,
+            selected: i == 0,
+            hover: false,
+            avatar: Some(AvatarSpec::Letter(ch.to_string())),
+            is_note: false,
+            action: xon_core::view::ViewAction::None,
+        }).collect()
     }
 
     unsafe fn read_target_bgra(target: &IDWriteBitmapRenderTarget, w: i32, h: i32) -> Vec<u32> {
