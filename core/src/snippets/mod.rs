@@ -20,5 +20,6 @@ pub use search::{
 };
 pub use session::{resolve_restore, RestorePlan, RestoreState, RESTORE_TTL_MS};
 pub use storage::{
-    Book, JsonSnippetStorage, LoadReport, SecretSealer, SnippetStorage, StoredDoc,
+    reload_library, Book, JsonSnippetStorage, LoadReport, ReloadOutcome, SecretSealer,
+    SnippetStorage, StoredDoc,
 };

@@ -46,6 +46,9 @@ impl Default for StoredDoc {
 
 #[derive(Clone, Debug, Default)]
 pub struct LoadReport {
+    /// `snippets.json` did not exist. Startup treats this as an empty library;
+    /// an explicit manual reload treats it as a failure so old data is kept.
+    pub missing: bool,
     pub skipped: usize,
     pub errors: Vec<String>,
     pub key_error: Option<String>,
@@ -64,6 +67,52 @@ impl LoadReport {
             || self.unsupported.is_some()
             || self.migration_failed
     }
+}
+
+/// Result of an explicit manual reload (`reload_library`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReloadOutcome {
+    /// Library disabled: nothing was read and the slot is untouched.
+    Disabled,
+    /// New data parsed and replaced the slot; counts describe the new book.
+    Reloaded { top_level: usize, total: usize, skipped: usize },
+    /// File missing / unparsable / unsupported: slot keeps the old data.
+    Failed { reason: String, had_old: bool },
+}
+
+/// Manually reload the snippet library from storage without a file watcher.
+/// On any load-level failure the existing book (if any) is left untouched.
+pub fn reload_library(
+    enabled: bool,
+    slot: &mut Option<Book>,
+    storage: &dyn SnippetStorage,
+    sealer: &dyn SecretSealer,
+) -> ReloadOutcome {
+    if !enabled {
+        return ReloadOutcome::Disabled;
+    }
+    let had_old = slot.is_some();
+    let (doc, mut report) = storage.load();
+    let reason = if report.missing {
+        Some("snippets.json 不存在".to_string())
+    } else if report.migration_failed {
+        Some(report.fatal.clone().unwrap_or_else(|| "v1 迁移失败".to_string()))
+    } else if report.migrated_v1 {
+        Some("检测到 v1 旧格式，请重启 xon 完成迁移".to_string())
+    } else if let Some(u) = &report.unsupported {
+        Some(u.clone())
+    } else {
+        report.fatal.clone()
+    };
+    if let Some(reason) = reason {
+        return ReloadOutcome::Failed { reason, had_old };
+    }
+    let book = Book::from_doc(doc, sealer, &mut report);
+    let top_level = book.root.children.len();
+    let total = book.index.entries.len();
+    let skipped = report.skipped;
+    *slot = Some(book);
+    ReloadOutcome::Reloaded { top_level, total, skipped }
 }
 
 pub trait SnippetStorage {
@@ -157,6 +206,7 @@ impl SnippetStorage for JsonSnippetStorage {
         let text = match std::fs::read_to_string(&self.path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                report.missing = true;
                 return (StoredDoc::default(), report)
             }
             Err(_) => {
@@ -166,8 +216,12 @@ impl SnippetStorage for JsonSnippetStorage {
         };
         let root: Value = match serde_json::from_str(&text) {
             Ok(v) => v,
-            Err(_) => {
-                report.fatal = Some("snippets.json 格式损坏，已按空库处理".to_string());
+            Err(e) => {
+                report.fatal = Some(format!(
+                    "snippets.json 格式损坏（第 {} 行第 {} 列）：{e}",
+                    e.line(),
+                    e.column()
+                ));
                 return (StoredDoc::default(), report);
             }
         };
@@ -1281,6 +1335,80 @@ mod tests {
         assert!(report.has_problems());
         assert_eq!(book.root.children.len(), 0);
         assert_eq!(std::fs::read_to_string(storage.path()).unwrap(), txt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn book_with_branch_key(tag: &str, top: &str) -> (PathBuf, JsonSnippetStorage, XorTestSealer, Book) {
+        let dir = temp_dir(tag);
+        let storage = JsonSnippetStorage::new(&dir);
+        let sealer = XorTestSealer { key: 0x21, fail: false };
+        let mut book = Book::from_doc(StoredDoc::default(), &sealer, &mut LoadReport::default());
+        book.ensure_branch_path(&p(&[top])).unwrap();
+        book.create_normal_leaf(&p(&[top, "账号"]), "zhangsan").unwrap();
+        book.save(&storage).unwrap();
+        (dir, storage, sealer, book)
+    }
+
+    #[test]
+    fn reload_success_replaces_book_and_counts_nodes() {
+        let (dir, storage, sealer, old_book) = book_with_branch_key("reload-ok", "合肥三院");
+        let mut slot = Some(old_book);
+        // Simulate a manual edit of snippets.json: rename the top-level branch.
+        let text = std::fs::read_to_string(storage.path()).unwrap();
+        let edited = text.replace("\"合肥三院\"", "\"1288-合肥三院\"");
+        assert_ne!(text, edited);
+        std::fs::write(storage.path(), edited).unwrap();
+
+        let outcome = reload_library(true, &mut slot, &storage, &sealer);
+        assert_eq!(outcome, ReloadOutcome::Reloaded { top_level: 1, total: 2, skipped: 0 });
+        let book = slot.as_ref().expect("reloaded book");
+        assert!(book.node_at(&p(&["合肥三院"])).is_none());
+        assert!(book.branch_at(&p(&["1288-合肥三院"])).is_some());
+        assert!(book.index.get(&p(&["1288-合肥三院", "账号"])).is_some());
+        assert!(book.index.get(&p(&["合肥三院", "账号"])).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_parse_failure_and_missing_file_keep_old_data() {
+        let (dir, storage, sealer, old_book) = book_with_branch_key("reload-bad", "合肥三院");
+        let mut slot = Some(old_book);
+        std::fs::write(storage.path(), "{\n  \"version\": 2,\n  \"root\": {\n").unwrap();
+        let outcome = reload_library(true, &mut slot, &storage, &sealer);
+        match outcome {
+            ReloadOutcome::Failed { reason, had_old } => {
+                assert!(had_old);
+                assert!(reason.contains("第 4 行") || reason.contains("第 3 行"), "{reason}");
+                assert!(reason.contains("列"), "{reason}");
+            }
+            other => panic!("expected failure, got {other:?}"),
+        }
+        let kept = slot.as_ref().expect("old book kept");
+        assert!(kept.branch_at(&p(&["合肥三院"])).is_some());
+        assert_eq!(kept.normal_value(&p(&["合肥三院", "账号"])), Some("zhangsan"));
+
+        std::fs::remove_file(storage.path()).unwrap();
+        let outcome = reload_library(true, &mut slot, &storage, &sealer);
+        assert_eq!(
+            outcome,
+            ReloadOutcome::Failed { reason: "snippets.json 不存在".to_string(), had_old: true }
+        );
+        let kept = slot.as_ref().expect("old book kept after missing file");
+        assert_eq!(kept.normal_value(&p(&["合肥三院", "账号"])), Some("zhangsan"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_disabled_skips_without_touching_slot() {
+        let (dir, storage, sealer, old_book) = book_with_branch_key("reload-off", "合肥三院");
+        let mut slot = Some(old_book);
+        std::fs::write(storage.path(), "not json").unwrap();
+        assert_eq!(reload_library(false, &mut slot, &storage, &sealer), ReloadOutcome::Disabled);
+        assert!(slot.as_ref().is_some_and(|b| b.branch_at(&p(&["合肥三院"])).is_some()));
+
+        let mut empty: Option<Book> = None;
+        assert_eq!(reload_library(false, &mut empty, &storage, &sealer), ReloadOutcome::Disabled);
+        assert!(empty.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

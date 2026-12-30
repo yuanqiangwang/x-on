@@ -89,7 +89,7 @@ use xon_core::snippets::import::ImportValue;
 use xon_core::snippets::model::{is_allowed_address, Node, NodeKind, PasteMode, MAX_DEPTH};
 use xon_core::snippets::search::SnippetFilter;
 use xon_core::snippets::session::{resolve_restore, RestoreState, RESTORE_TTL_MS};
-use xon_core::snippets::{Book, JsonSnippetStorage, PlainSecret};
+use xon_core::snippets::{reload_library, Book, JsonSnippetStorage, PlainSecret, ReloadOutcome};
 use xon_core::view::{derive_view, SnippetContext, SnippetRef, ViewAction as RowAction, ViewParams, ViewState};
 use snipform::{FormField, FormMode, FormSaveOutcome, FormState};
 use render::Renderer;
@@ -249,6 +249,44 @@ struct SelAnim {
     start: Instant,
 }
 
+/// Snippet-library half of a manual "重建索引" run, reported together with the
+/// app-index counts once the background rebuild lands.
+#[derive(Clone, Debug)]
+enum SnippetReloadNote {
+    Disabled,
+    Editing,
+    Reloaded { top_level: usize, total: usize, skipped: usize },
+    Failed { reason: String, had_old: bool },
+}
+
+fn format_rescan_report(total: usize, added: usize, removed: usize, note: &SnippetReloadNote) -> String {
+    match note {
+        SnippetReloadNote::Disabled => {
+            format!("索引已重建：应用共 {total} 个（新增 {added}，移除 {removed}）")
+        }
+        SnippetReloadNote::Editing => {
+            format!("索引已重建：应用共 {total} 个（新增 {added}，移除 {removed}）；片段库编辑中，未重载")
+        }
+        SnippetReloadNote::Reloaded { top_level, total: nodes, skipped } => {
+            let mut msg = format!(
+                "索引已重建：应用共 {total} 个（新增 {added}，移除 {removed}）；片段库已重载：{top_level} 个顶层节点 / {nodes} 个节点"
+            );
+            if *skipped > 0 {
+                msg.push_str(&format!("（跳过 {skipped} 个无效节点）"));
+            }
+            msg
+        }
+        SnippetReloadNote::Failed { reason, had_old } => {
+            let app = format!("应用索引已重建（共 {total} 个，新增 {added}，移除 {removed}）");
+            if *had_old {
+                format!("{app}；片段库加载失败，已保留旧数据：{reason}")
+            } else {
+                format!("{app}；片段库加载失败：{reason}")
+            }
+        }
+    }
+}
+
 struct App {
     dir: PathBuf,
     store: xon_core::config::ConfigStore,
@@ -256,6 +294,10 @@ struct App {
     icon_cache: xon_core::icon_cache::IconCache,
     matcher: xon_core::matcher::AppMatcher,
     known_paths: HashSet<String>,
+    /// `target_path` set of the last applied app-index snapshot (for rescan diff).
+    index_targets: HashSet<String>,
+    /// Snippet half of an in-flight manual rescan; consumed by `apply_index_snapshot`.
+    pending_rescan: Option<SnippetReloadNote>,
     theme_module: xon_core::theme::ThemeModule,
     commands: Vec<xon_core::slash::CommandDef>,
     applied_autostart: bool,
@@ -342,6 +384,8 @@ impl App {
             icon_cache,
             matcher: xon_core::matcher::AppMatcher::new(),
             known_paths: HashSet::new(),
+            index_targets: HashSet::new(),
+            pending_rescan: None,
             theme_module,
             commands: xon_core::slash::build_commands(),
             edit: EditBuffer::new(),
@@ -466,6 +510,55 @@ impl App {
         self.snip_filter = SnippetFilter::All;
         self.snip_restore = None;
         self.paste_target = None;
+    }
+
+    /// Manual snippet reload triggered by tray「重建索引」. Never runs while a
+    /// form is open (edits / pending-password actions live in that form), so the
+    /// user's in-progress state is not clobbered; the report says so instead.
+    fn reload_snippets_manual(&mut self, hwnd: HWND) -> SnippetReloadNote {
+        if !self.cfg.snippets_enabled {
+            return SnippetReloadNote::Disabled;
+        }
+        if self.form.is_some() {
+            self.trace("snippet_reload", "ok=0 skipped=editing");
+            return SnippetReloadNote::Editing;
+        }
+        let storage = JsonSnippetStorage::new(&self.dir);
+        let sealer = dpapi::DpapiSealer;
+        match reload_library(true, &mut self.snippet_book, &storage, &sealer) {
+            ReloadOutcome::Disabled => SnippetReloadNote::Disabled,
+            ReloadOutcome::Reloaded { top_level, total, skipped } => {
+                if let Some(book) = self.snippet_book.as_ref() {
+                    if book.branch_at(&self.snip_path).is_none() {
+                        self.snip_path.clear();
+                        self.snip_filter = SnippetFilter::All;
+                        self.selected = 0;
+                    }
+                    let restore_ok = self
+                        .snip_restore
+                        .as_ref()
+                        .is_some_and(|st| book.branch_at(&st.path).is_some_and(|b| !b.children.is_empty()));
+                    if !restore_ok {
+                        self.snip_restore = None;
+                    }
+                }
+                self.trace(
+                    "snippet_reload",
+                    &format!("ok=1 top_level={top_level} nodes={total} skipped={skipped}"),
+                );
+                if self.visible {
+                    self.recompute(hwnd);
+                }
+                SnippetReloadNote::Reloaded { top_level, total, skipped }
+            }
+            ReloadOutcome::Failed { reason, had_old } => {
+                self.trace(
+                    "snippet_reload",
+                    &format!("ok=0 had_old={} reason={}", had_old as u8, reason.replace('"', "'")),
+                );
+                SnippetReloadNote::Failed { reason, had_old }
+            }
+        }
     }
 
     fn ensure_snippet_key(book: &mut Book) -> Result<(), String> {
@@ -2080,10 +2173,19 @@ impl App {
             let total = apps.len();
             let store_n = apps.iter().filter(|a| xon_core::store::is_store_launch_path(&a.launch_path)).count();
             let sys_n = apps.iter().filter(|a| xon_core::is_system_uri(&a.launch_path)).count();
+            let new_targets: HashSet<String> = apps.iter().map(|a| a.target_path.clone()).collect();
+            let added = new_targets.difference(&self.index_targets).count();
+            let removed = self.index_targets.difference(&new_targets).count();
+            self.index_targets = new_targets;
             self.trace("index_ready", &format!("count={total} store={store_n} system={sys_n}"));
             self.known_paths = apps.iter().map(|a| a.launch_path.clone()).collect();
             self.matcher.index(apps);
             self.refresh_usage();
+            if let Some(note) = self.pending_rescan.take() {
+                let msg = format_rescan_report(total, added, removed, &note);
+                self.trace("rescan_report", &msg.replace('"', "'"));
+                self.notify_user("xon", &msg);
+            }
             if self.visible {
                 self.recompute(hwnd);
             }
@@ -2564,7 +2666,7 @@ impl App {
             items.push(MenuItem::Item(tray::TID_IMPORT_SNIPPETS, "导入片段模板…".to_string()));
         }
         items.push(MenuItem::Item(tray::TID_OPEN_CONFIG, "打开用户文件夹".to_string()));
-        items.push(MenuItem::Item(tray::TID_RESCAN, "重扫索引".to_string()));
+        items.push(MenuItem::Item(tray::TID_RESCAN, "重建索引".to_string()));
         items.push(MenuItem::Item(tray::TID_CLEAR_USAGE, "清空使用记录".to_string()));
         items.push(MenuItem::Item(tray::TID_CLEAR_ICONS, "清除图标缓存".to_string()));
         items.push(MenuItem::Sep);
@@ -2596,6 +2698,8 @@ impl App {
             Some(tray::TID_OPEN_CONFIG) => self.open_user_folder(),
             Some(tray::TID_RESCAN) => {
                 self.icon_tries.clear();
+                let note = self.reload_snippets_manual(hwnd);
+                self.pending_rescan = Some(note);
                 self.request_index_rebuild(hwnd);
             }
             Some(tray::TID_CLEAR_USAGE) => {
