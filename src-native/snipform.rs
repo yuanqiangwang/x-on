@@ -28,8 +28,7 @@ pub enum FormField {
     CopyPending,
     ConfirmPending,
     CancelPending,
-    Save,
-    Cancel,
+    Close,
 }
 
 impl FormField {
@@ -183,13 +182,13 @@ impl FormState {
                     emoji: "🏷️",
                     label: "类型".into(),
                     value: if self.is_secret {
-                        "敏感 · 仅 DPAPI 密文落盘".into()
+                        "敏感 · DPAPI 密文，回车自动加密保存".into()
                     } else {
-                        "普通 · 正文明文存储".into()
+                        "普通 · 明文，输入即自动保存".into()
                     },
                 });
                 let val = if self.is_secret {
-                    self.masked_value("已输入，保存时加密", "（必填，回车输入，输入时掩码）")
+                    self.masked_value("已输入，回车即保存", "（必填，回车输入，输入时掩码）")
                 } else if self.value_input.is_empty() {
                     "（必填，回车编辑）".into()
                 } else {
@@ -227,7 +226,7 @@ impl FormState {
                         field: FormField::Value,
                         emoji: "🔐",
                         label: "新值".into(),
-                        value: self.masked_value("已输入，保存时替换", "留空 = 不修改"),
+                        value: self.masked_value("已输入，回车即替换", "留空 = 不修改"),
                     });
                     rows.push(FormRow {
                         field: FormField::Length,
@@ -281,16 +280,10 @@ impl FormState {
             }
         }
         rows.push(FormRow {
-            field: FormField::Save,
-            emoji: "💾",
-            label: "保存".into(),
-            value: "写入 snippets.json".into(),
-        });
-        rows.push(FormRow {
-            field: FormField::Cancel,
+            field: FormField::Close,
             emoji: "↩️",
-            label: "返回".into(),
-            value: "不保存当前修改".into(),
+            label: "关闭".into(),
+            value: "更改已自动保存（Esc）".into(),
         });
         rows
     }
@@ -395,6 +388,23 @@ mod tests {
         assert_eq!(r.key, "旧键");
         assert_eq!(r.field_text(FormField::Key), "旧键");
         assert!(!r.rows().iter().any(|x| x.field == FormField::Value));
+    }
+
+    #[test]
+    fn every_form_mode_ends_with_autosave_close_row_without_save_row() {
+        let forms = vec![
+            FormState::new(vec!["医院".into()]),
+            FormState::edit_leaf(vec!["公司".into(), "地址".into()], "地址", false, Some("x"), false, PasswordPolicy::default()),
+            FormState::edit_leaf(vec!["公司".into(), "密码".into()], "密码", true, None, false, PasswordPolicy::default()),
+            FormState::rename(vec![], "旧键"),
+        ];
+        for f in forms {
+            let rows = f.rows();
+            let last = rows.last().unwrap();
+            assert_eq!(last.field, FormField::Close);
+            assert!(last.value.contains("已自动保存"));
+            assert_eq!(rows.iter().filter(|r| r.field == FormField::Close).count(), 1);
+        }
     }
 
     #[test]

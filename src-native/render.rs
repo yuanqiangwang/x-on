@@ -784,13 +784,11 @@ impl Renderer {
         let mut groups: Vec<Vec<(&str, bool)>> = Vec::new();
         if f.form_mode {
             if f.form_editing {
-                groups.push(vec![("↵", true), (" 确定", false)]);
-                groups.push(vec![("Esc", true), (" 取消编辑", false)]);
+                groups.push(vec![("↵ / Esc", true), (" 完成编辑", false)]);
             } else {
                 groups.push(vec![("↑↓", true), (" 选择", false)]);
                 groups.push(vec![("↵", true), (" 编辑/执行", false)]);
-                groups.push(vec![("Ctrl+S", true), (" 保存", false)]);
-                groups.push(vec![("Esc", true), (" 返回", false)]);
+                groups.push(vec![("Esc", true), (" 关闭", false)]);
             }
         } else {
             if !f.show_list {
