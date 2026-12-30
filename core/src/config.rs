@@ -15,13 +15,21 @@ use crate::snippets::PasteMode;
 pub const DEFAULT_ACCELERATOR: &str = "Alt+Space";
 pub const DEFAULT_MATERIAL: &str = "opaque";
 
-/// Acrylic opacity (`acrylic_opacity`) valid range and slider step.
-/// Missing field = auto (dark 0.80 / light 0.85); a number outside this range or a
+/// Acrylic opacity (`acrylic_opacity`) valid range and `/theme` slider step (finalized 2026-12-30).
+/// Missing field = auto (0.95 for both dark and light); a number outside this range or a
 /// non-number value is treated as illegal: effective falls back to auto and the raw
 /// config value is preserved in place (same policy as an unknown `material` value).
 pub const ACRYLIC_OPACITY_MIN: f32 = 0.60;
-pub const ACRYLIC_OPACITY_MAX: f32 = 0.95;
-pub const ACRYLIC_OPACITY_STEP: f32 = 0.02;
+pub const ACRYLIC_OPACITY_MAX: f32 = 0.98;
+pub const ACRYLIC_OPACITY_STEP: f32 = 0.01;
+/// Finalized auto default concentration for both dark and light themes.
+pub const ACRYLIC_OPACITY_AUTO_DEFAULT: f32 = 0.95;
+
+/// `/theme` ←/→ preview step result: adds `delta`, clamps to the legal range and rounds
+/// to 0.01 precision so floating-point drift never accumulates over repeated presses.
+pub fn step_acrylic_opacity(current: f32, delta: f32) -> f32 {
+    ((current + delta).clamp(ACRYLIC_OPACITY_MIN, ACRYLIC_OPACITY_MAX) * 100.0).round() / 100.0
+}
 
 /// Window material preference (`opaque` | `acrylic`). Stored as text in settings.json
 /// so unknown future values never fail JSON parsing; runtime interpretation falls back
@@ -126,7 +134,7 @@ impl Config {
     }
 
     /// Effective configured Acrylic opacity, or `None` when missing / illegal (= auto).
-    /// A number is legal only when finite and within [0.60, 0.95] inclusive.
+    /// A number is legal only when finite and within [0.60, 0.98] inclusive.
     pub fn acrylic_opacity_valid(&self) -> Option<f32> {
         let serde_json::Value::Number(n) = self.acrylic_opacity.as_ref()? else { return None };
         let v = n.as_f64()?;
@@ -191,7 +199,7 @@ pub const DEFAULT_SETTINGS_TEMPLATE: &str = r#"{
   // 窗口材质：opaque = 不透明（默认）；acrylic = 半透明微透（仅主窗口，右键菜单保持不透明，无背景模糊）。改后立即生效
   "material": "opaque",
   // Acrylic 材质浓度（acrylic_opacity，可选数字）：仅 material = acrylic 时生效，深浅色共用该值
-  // 有效范围 0.60–0.95；缺省 = 自动（深色 0.80 / 浅色 0.85）；非数字或越界视为非法，回退自动并保留原值
+  // 有效范围 0.60–0.98；缺省 = 自动（深浅色均 0.95）；非数字或越界视为非法，回退自动并保留原值
   // 也可在 /theme 选中「材质 · Acrylic」行用 ←→ 调节（实时预览不写盘，回车写入本项）。改后立即生效
   // 自定义配色：令牌名 → 任意 CSS 颜色，留空/缺省 = 用当前主题的默认值。改后立即生效
   // 也可在启动器里输入 /theme，从内置配色预设一键套用（会写满下面这些项）
@@ -287,7 +295,7 @@ impl ConfigStore {
         }
         let opacity = match opacity {
             Some(v) if v.is_finite() && v >= ACRYLIC_OPACITY_MIN && v <= ACRYLIC_OPACITY_MAX => Some(v),
-            Some(v) => return Err(format!("浓度超出范围：{v}（可用：0.60–0.95）")),
+            Some(v) => return Err(format!("浓度超出范围：{v}（可用：0.60–0.98）")),
             None => None,
         };
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
@@ -684,21 +692,20 @@ mod tests {
         assert_eq!(missing.acrylic_opacity_valid(), None);
         assert_eq!(missing.acrylic_opacity_invalid_raw(), None);
         assert!(DEFAULT_SETTINGS_TEMPLATE.contains("acrylic_opacity"));
-        assert!(DEFAULT_SETTINGS_TEMPLATE.contains("0.60–0.95"));
-        assert!(DEFAULT_SETTINGS_TEMPLATE.contains("深色 0.80"));
-        assert!(DEFAULT_SETTINGS_TEMPLATE.contains("浅色 0.85"));
+        assert!(DEFAULT_SETTINGS_TEMPLATE.contains("0.60–0.98"));
+        assert!(DEFAULT_SETTINGS_TEMPLATE.contains("深浅色均 0.95"));
 
         let ok: Config = json5::from_str(r#"{"acrylic_opacity": 0.72}"#).unwrap();
         assert!((ok.acrylic_opacity_valid().unwrap() - 0.72).abs() < 1e-6);
         assert_eq!(ok.acrylic_opacity_invalid_raw(), None);
         let min: Config = json5::from_str(r#"{"acrylic_opacity": 0.60}"#).unwrap();
         assert!((min.acrylic_opacity_valid().unwrap() - 0.60).abs() < 1e-6);
-        let max: Config = json5::from_str(r#"{"acrylic_opacity": 0.95}"#).unwrap();
-        assert!((max.acrylic_opacity_valid().unwrap() - 0.95).abs() < 1e-6);
+        let max: Config = json5::from_str(r#"{"acrylic_opacity": 0.98}"#).unwrap();
+        assert!((max.acrylic_opacity_valid().unwrap() - 0.98).abs() < 1e-6);
 
         for raw in [
             r#"{"acrylic_opacity": 0.59}"#,
-            r#"{"acrylic_opacity": 0.96}"#,
+            r#"{"acrylic_opacity": 0.99}"#,
             r#"{"acrylic_opacity": "0.8"}"#,
             r#"{"acrylic_opacity": true}"#,
         ] {
@@ -706,6 +713,17 @@ mod tests {
             assert_eq!(cfg.acrylic_opacity_valid(), None, "{raw}");
             assert!(cfg.acrylic_opacity_invalid_raw().is_some(), "{raw}");
         }
+    }
+
+    #[test]
+    fn step_acrylic_opacity_uses_point_zero_one_and_clamps() {
+        assert_eq!(ACRYLIC_OPACITY_STEP, 0.01);
+        assert!((step_acrylic_opacity(0.95, ACRYLIC_OPACITY_STEP) - 0.96).abs() < 1e-6);
+        assert!((step_acrylic_opacity(0.97, ACRYLIC_OPACITY_STEP) - 0.98).abs() < 1e-6);
+        assert_eq!(step_acrylic_opacity(0.98, ACRYLIC_OPACITY_STEP), 0.98);
+        assert_eq!(step_acrylic_opacity(0.60, -ACRYLIC_OPACITY_STEP), 0.60);
+        assert!((step_acrylic_opacity(0.61, -ACRYLIC_OPACITY_STEP) - 0.60).abs() < 1e-6);
+        assert_eq!(ACRYLIC_OPACITY_AUTO_DEFAULT, 0.95);
     }
 
     #[test]

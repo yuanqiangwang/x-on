@@ -1696,16 +1696,15 @@ impl App {
     }
 
     /// While the Acrylic row is selected under `/theme`, ←/→ steps the preview concentration
-    /// by 0.02 (clamped to the legal range), updates the live presentation and leaves disk
-    /// untouched. Returns false when the key should keep its normal cursor-move behavior.
+    /// by `ACRYLIC_OPACITY_STEP` (0.01, clamped to the legal range), updates the live presentation
+    /// and leaves disk untouched. Returns false when the key keeps its normal cursor-move behavior.
     fn adjust_acrylic_opacity(&mut self, delta: f32, hwnd: HWND) -> bool {
         let on_acrylic_row = self.view.active_cmd.as_deref() == Some("theme")
             && self.view.preview_target.as_ref().and_then(|a| a.material_pref()) == Some(MaterialPref::Acrylic);
         if !on_acrylic_row {
             return false;
         }
-        let base = self.effective_acrylic_opacity();
-        let next = ((base + delta).clamp(ACRYLIC_OPACITY_MIN, ACRYLIC_OPACITY_MAX) * 100.0).round() / 100.0;
+        let next = xon_core::config::step_acrylic_opacity(self.effective_acrylic_opacity(), delta);
         self.preview_opacity = Some(next);
         self.recompute(hwnd);
         self.trace(

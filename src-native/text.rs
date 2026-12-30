@@ -28,6 +28,8 @@ fn wide_str(s: &str) -> Vec<u16> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FontId {
     Input,
+    /// Search box empty-state placeholder: Regular weight (secondary hint, not body text).
+    Placeholder,
     Name,
     Sub,
     Idx,
@@ -36,6 +38,9 @@ pub enum FontId {
     Menu,
     Emoji,
 }
+
+/// Body weight target for result titles and typed search input (500 Medium).
+pub const FONT_WEIGHT_MEDIUM: DWRITE_FONT_WEIGHT = DWRITE_FONT_WEIGHT(500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HAlign {
@@ -141,6 +146,7 @@ pub struct TextSystem {
     gdi: IDWriteGdiInterop,
     params: IDWriteRenderingParams,
     input: IDWriteTextFormat,
+    placeholder: IDWriteTextFormat,
     name: IDWriteTextFormat,
     sub: IDWriteTextFormat,
     idx: IDWriteTextFormat,
@@ -166,6 +172,37 @@ fn font_metrics(coll: Option<&IDWriteFontCollection>, family: &str, weight: DWRI
         let mut m = DWRITE_FONT_METRICS::default();
         font.GetMetrics(&mut m);
         m
+    }
+}
+
+/// Resolve the body weight (500 Medium) for `family`:
+/// - Uses the real 500 face when the family actually contains one (`font.GetWeight() == 500`).
+/// - Otherwise falls back to Regular 400 (`DWRITE_FONT_WEIGHT_NORMAL`), NOT synthetic bold.
+///
+/// Fallback policy (chosen deliberately): **保持常规 Regular 400**。
+/// 1. 默认 `Microsoft YaHei` 只有 Light 300 / Regular 400 / Bold 700，没有 Medium 500；若直接把
+///    500 交给 `CreateTextFormat`，DirectWrite 的最近字重匹配行为随字体族漂移（可能选 400 也可能选 700）。
+/// 2. 不选「合成加粗」（偏移叠画两遍）：在 12–18px 中文灰度抗锯齿下叠画会让笔画发灰、边缘发虚，
+///    与本次「字体清晰度」目标相悖；也不会意外跳到 Bold 700 过重。
+/// 字体族自带 Medium 500 字面（如部分第三方字体）时仍使用真实 500 字面。
+fn medium_or_regular_weight(coll: Option<&IDWriteFontCollection>, family: &str) -> DWRITE_FONT_WEIGHT {
+    unsafe {
+        let Some(coll) = coll else { return DWRITE_FONT_WEIGHT_NORMAL };
+        let fam_w = wide(family);
+        let mut index = 0u32;
+        let mut exists = windows::core::BOOL(0);
+        if coll.FindFamilyName(PCWSTR(fam_w.as_ptr()), &mut index, &mut exists).is_err() || !exists.as_bool() {
+            return DWRITE_FONT_WEIGHT_NORMAL;
+        }
+        let Ok(fam) = coll.GetFontFamily(index) else { return DWRITE_FONT_WEIGHT_NORMAL };
+        for i in 0..fam.GetFontCount() {
+            if let Ok(f) = fam.GetFont(i) {
+                if f.GetWeight() == FONT_WEIGHT_MEDIUM {
+                    return FONT_WEIGHT_MEDIUM;
+                }
+            }
+        }
+        DWRITE_FONT_WEIGHT_NORMAL
     }
 }
 
@@ -220,18 +257,21 @@ impl TextSystem {
             )?;
             let mut coll: Option<IDWriteFontCollection> = None;
             let _ = factory.GetSystemFontCollection(&mut coll, false);
+            let body_weight = medium_or_regular_weight(coll.as_ref(), family);
             let m_normal = font_metrics(coll.as_ref(), family, DWRITE_FONT_WEIGHT_NORMAL);
+            let m_body = font_metrics(coll.as_ref(), family, body_weight);
             let m_bold = font_metrics(coll.as_ref(), family, DWRITE_FONT_WEIGHT_BOLD);
             let m_emoji = font_metrics(coll.as_ref(), "Segoe UI Emoji", DWRITE_FONT_WEIGHT_NORMAL);
-            let input = make_format(&factory, family, 18.0, DWRITE_FONT_WEIGHT_NORMAL, Some(24.0), m_normal)?;
-            let name = make_format(&factory, family, 14.0, DWRITE_FONT_WEIGHT_NORMAL, Some(17.5), m_normal)?;
+            let input = make_format(&factory, family, 18.0, body_weight, Some(24.0), m_body)?;
+            let placeholder = make_format(&factory, family, 18.0, DWRITE_FONT_WEIGHT_NORMAL, Some(24.0), m_normal)?;
+            let name = make_format(&factory, family, 14.0, body_weight, Some(17.5), m_body)?;
             let sub = make_format(&factory, family, 12.0, DWRITE_FONT_WEIGHT_NORMAL, Some(16.0), m_normal)?;
             let idx = make_format(&factory, family, 12.0, DWRITE_FONT_WEIGHT_NORMAL, Some(16.0), m_normal)?;
             let footer = make_format(&factory, family, 12.0, DWRITE_FONT_WEIGHT_NORMAL, Some(16.0), m_normal)?;
             let letter = make_format(&factory, family, 16.0, DWRITE_FONT_WEIGHT_BOLD, None, m_bold)?;
             let menu = make_format(&factory, family, 12.0, DWRITE_FONT_WEIGHT_NORMAL, Some(18.0), m_normal)?;
             let emoji = make_format(&factory, "Segoe UI Emoji", 20.0, DWRITE_FONT_WEIGHT_NORMAL, Some(20.0), m_emoji)?;
-            Ok(Self { factory, gdi, params, input, name, sub, idx, footer, letter, menu, emoji })
+            Ok(Self { factory, gdi, params, input, placeholder, name, sub, idx, footer, letter, menu, emoji })
         }
     }
 
@@ -249,6 +289,7 @@ impl TextSystem {
     fn format(&self, font: FontId) -> &IDWriteTextFormat {
         match font {
             FontId::Input => &self.input,
+            FontId::Placeholder => &self.placeholder,
             FontId::Name => &self.name,
             FontId::Sub => &self.sub,
             FontId::Idx => &self.idx,
@@ -365,7 +406,40 @@ impl TextSystem {
             let _ = layout.Draw(None, &renderer, left, top);
         }
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
 
+    #[test]
+    fn body_is_medium_or_regular_fallback_and_secondary_stays_regular() {
+        let t = TextSystem::new("Microsoft YaHei").expect("text system");
+        unsafe {
+            let mut coll: Option<IDWriteFontCollection> = None;
+            let _ = t.factory.GetSystemFontCollection(&mut coll, false);
+            let expected_body = medium_or_regular_weight(coll.as_ref(), "Microsoft YaHei");
+            assert_eq!(t.format(FontId::Input).GetFontWeight(), expected_body);
+            assert_eq!(t.format(FontId::Name).GetFontWeight(), expected_body);
+            assert_eq!(t.format(FontId::Placeholder).GetFontWeight(), DWRITE_FONT_WEIGHT_NORMAL);
+            assert_eq!(t.format(FontId::Sub).GetFontWeight(), DWRITE_FONT_WEIGHT_NORMAL);
+            assert_eq!(t.format(FontId::Footer).GetFontWeight(), DWRITE_FONT_WEIGHT_NORMAL);
+            assert_eq!(t.format(FontId::Letter).GetFontWeight(), DWRITE_FONT_WEIGHT_BOLD);
+        }
+    }
 
+    #[test]
+    fn missing_medium_face_resolves_to_regular_400() {
+        unsafe {
+            let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+            let mut coll: Option<IDWriteFontCollection> = None;
+            factory.GetSystemFontCollection(&mut coll, false).unwrap();
+            // Consolas ships Regular(400) + Bold(700) without Medium(500); must fall back to 400, not Bold 700.
+            assert_eq!(medium_or_regular_weight(coll.as_ref(), "Consolas"), DWRITE_FONT_WEIGHT_NORMAL);
+            // Unknown family also falls back to Regular 400.
+            assert_eq!(medium_or_regular_weight(coll.as_ref(), "No Such Font Family 12345"), DWRITE_FONT_WEIGHT_NORMAL);
+            // A custom family name with non-existent family is handled without panicking for TextSystem too.
+            assert!(TextSystem::new("No Such Font Family 12345").is_ok());
+        }
+    }
 }

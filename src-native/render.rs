@@ -116,13 +116,10 @@ pub(crate) fn force_opaque_alpha(pixels: &mut [u32]) {
 
 /// Named Acrylic tint alpha for the `bg` token (17 token definitions stay unchanged).
 /// The main window is a layered ULW window, so this tint composites directly over the real
-/// desktop behind it (DWM's system backdrop is kept off there):
-/// - Dark 0.80: ~20% of whatever is behind the window shows through while the dark panel
-///   keeps enough body for foreground rows to stand out over bright/variegated wallpapers.
-/// - Light 0.85: light `bg` tint is bright so dark text keeps contrast while ~15% of the
-///   desktop still shows through.
-pub const ACRYLIC_BG_ALPHA_DARK: f32 = 0.80;
-pub const ACRYLIC_BG_ALPHA_LIGHT: f32 = 0.85;
+/// desktop behind it (DWM's system backdrop is kept off there). Finalized auto default is
+/// 0.95 for both dark and light (only 5% desktop bleed-through; range 0.60–0.98).
+pub const ACRYLIC_BG_ALPHA_DARK: f32 = xon_core::config::ACRYLIC_OPACITY_AUTO_DEFAULT;
+pub const ACRYLIC_BG_ALPHA_LIGHT: f32 = xon_core::config::ACRYLIC_OPACITY_AUTO_DEFAULT;
 
 /// Acrylic-only multipliers for low-alpha backing layers (theme token definitions stay
 /// unchanged; opaque mode keeps the raw token alphas so its pixel baseline cannot move).
@@ -137,7 +134,7 @@ fn boost_alpha(c: [f32; 4], factor: f32) -> [f32; 4] {
 }
 
 /// Resolve the effective Acrylic background tint concentration:
-/// preview value > configured value > theme default (dark 0.80 / light 0.85).
+/// preview value > configured value > theme default (0.95 for both dark and light).
 /// The result is clamped to the legal range as a last line of defence; config parsing
 /// already rejects out-of-range entries (they fall back to auto).
 pub fn acrylic_bg_alpha(dark: bool, preview: Option<f32>, config: Option<f32>) -> f32 {
@@ -1466,7 +1463,7 @@ impl Renderer {
                     mdc,
                     pw,
                     ph,
-                    FontId::Input,
+                    FontId::Placeholder,
                     &placeholder,
                     self.colors.muted,
                     D2D_RECT_F { left: INPUT_X, top: 12.0, right: INPUT_RIGHT, bottom: 44.0 },
@@ -1971,7 +1968,8 @@ mod tests {
         assert_eq!(acrylic_bg_alpha(false, Some(0.88), Some(0.72)), 0.88);
         // Out-of-range inputs are clamped defensively to the legal range.
         assert_eq!(acrylic_bg_alpha(true, Some(0.10), None), 0.60);
-        assert_eq!(acrylic_bg_alpha(true, Some(1.50), None), 0.95);
+        assert_eq!(acrylic_bg_alpha(true, Some(1.50), None), 0.98);
+        assert_eq!(acrylic_bg_alpha(false, Some(1.50), None), 0.98);
         let tm = xon_core::theme::ThemeModule::new(xon_core::theme::ThemeMode::Dark);
         let colors = xon_core::theme::resolved_colors(&tm.appearance());
         let mut r = Renderer::new(HWND::default(), 96.0, "Microsoft YaHei", colors).expect("renderer");

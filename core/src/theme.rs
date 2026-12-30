@@ -330,7 +330,7 @@ pub fn default_color_pairs(mode: ThemeMode) -> [(&'static str, &'static str); 17
             ("bg-raised", "#0a0d12"),
             ("text", "#a7bdae"),
             ("text-head", "#e6f2ea"),
-            ("muted", "#6d8075"),
+            ("muted", "#8b9d92"),
             ("accent", "#3dff9e"),
             ("accent-dim", "rgba(61, 255, 158, 0.35)"),
             ("accent-faint", "rgba(61, 255, 158, 0.1)"),
@@ -339,7 +339,7 @@ pub fn default_color_pairs(mode: ThemeMode) -> [(&'static str, &'static str); 17
             ("border-raised", "rgba(61, 255, 158, 0.18)"),
             ("hover", "rgba(167, 189, 174, 0.06)"),
             ("border", "rgba(167, 189, 174, 0.14)"),
-            ("sub-on-accent", "#819589"),
+            ("sub-on-accent", "#9fb3a7"),
             ("glow-color", "rgba(61, 255, 158, 0.35)"),
             ("shadow-1", "rgba(0, 0, 0, 0.5)"),
             ("shadow-2", "rgba(0, 0, 0, 0.45)"),
@@ -349,7 +349,7 @@ pub fn default_color_pairs(mode: ThemeMode) -> [(&'static str, &'static str); 17
             ("bg-raised", "#ffffff"),
             ("text", "#3a4b40"),
             ("text-head", "#14201a"),
-            ("muted", "#5b6b60"),
+            ("muted", "#404f46"),
             ("accent", "#056a3b"),
             ("accent-dim", "rgba(5, 106, 59, 0.35)"),
             ("accent-faint", "rgba(5, 106, 59, 0.1)"),
@@ -358,7 +358,7 @@ pub fn default_color_pairs(mode: ThemeMode) -> [(&'static str, &'static str); 17
             ("border-raised", "rgba(5, 106, 59, 0.18)"),
             ("hover", "rgba(58, 75, 64, 0.06)"),
             ("border", "rgba(58, 75, 64, 0.14)"),
-            ("sub-on-accent", "#4f6055"),
+            ("sub-on-accent", "#38473e"),
             ("glow-color", "transparent"),
             ("shadow-1", "rgba(20, 32, 26, 0.16)"),
             ("shadow-2", "rgba(20, 32, 26, 0.14)"),
@@ -809,6 +809,39 @@ mod tests {
         assert_eq!(t.is_option_current(&CommandAction::ThemePref(ThemePref::Auto)), true);
         assert_eq!(t.is_option_current(&CommandAction::DefaultColors), true);
         assert_eq!(t.is_option_current(&CommandAction::Palette("ocean".into())), false);
+    }
+
+    #[test]
+    fn secondary_tokens_have_high_contrast_and_keep_hierarchy() {
+        fn rel_lum(c: [f32; 4]) -> f32 {
+            let f = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2])
+        }
+        let contrast = |a: [f32; 4], b: [f32; 4]| {
+            let (la, lb) = (rel_lum(a), rel_lum(b));
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        };
+        let check = |name: &str, app: ThemeAppearance| {
+            let c = resolved_colors(&app);
+            let bg = c.bg;
+            let m_cr = contrast(c.muted, bg);
+            let s_cr = contrast(c.sub_on_accent, bg);
+            let head_cr = contrast(c.text_head, bg);
+            assert!(m_cr >= 7.0, "{name}: muted contrast {m_cr:.2} below 7.0");
+            assert!(s_cr >= 8.5, "{name}: sub-on-accent contrast {s_cr:.2} below 8.5");
+            assert!(m_cr < head_cr && s_cr < head_cr, "{name}: secondary text must stay below result-title (text-head) contrast");
+            // Direction: dark themes brighten muted, light themes darken muted toward black.
+            if app.theme == ThemeMode::Dark {
+                assert!(rel_lum(c.muted) > 0.20, "{name}: dark muted should be brightened");
+            } else {
+                assert!(rel_lum(c.muted) < 0.12, "{name}: light muted should be darkened");
+            }
+        };
+        check("default-dark", ThemeAppearance { theme: ThemeMode::Dark, colors: ThemeColors::new() });
+        check("default-light", ThemeAppearance { theme: ThemeMode::Light, colors: ThemeColors::new() });
+        for p in PALETTES.iter() {
+            check(p.id, ThemeAppearance { theme: p.theme, colors: p.colors.clone() });
+        }
     }
 
     #[test]

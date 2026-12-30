@@ -253,7 +253,7 @@ pwsh -File benchmarks/bench.ps1 -ExePath target/release/xon.exe -HotkeyKey F12
   },
   "theme": "auto",             // auto / light / dark
   "material": "opaque",        // opaque 不透明（默认）/ acrylic 半透明微透（仅主窗口，无背景模糊）
-  // "acrylic_opacity": 0.95,  // 可选，0.60–0.95；缺省自动（深色 0.80 / 浅色 0.85），非法值回退自动并保留原值
+  // "acrylic_opacity": 0.95,  // 可选，0.60–0.98（/theme 步进 0.01）；缺省自动（深浅色均 0.95），非法值回退自动并保留原值
   "colors": {                  // 配色令牌覆盖，留空按主题预设取值
     "accent": "#ff7a45"
   },
