@@ -112,6 +112,7 @@ const WM_TEST_FORM_NEW: u32 = WM_APP + 79;
 const WM_TEST_FORM_EDIT_SELECTED: u32 = WM_APP + 80;
 const WM_TEST_TRAY_MENU: u32 = WM_APP + 81;
 const WM_TEST_RESTORE_SELECTED: u32 = WM_APP + 82;
+const WM_TEST_RESCAN: u32 = WM_APP + 83;
 
 const REMOVE_PORTABLE_BASE: usize = 2000;
 const MAX_ICON_TRIES: u32 = 3;
@@ -259,6 +260,30 @@ enum SnippetReloadNote {
     Failed { reason: String, had_old: bool },
 }
 
+/// Transient in-window notice (note rows at the bottom of the list). Used for
+/// the manual rescan report because Windows can suppress tray balloons (e.g.
+/// Do Not Disturb), which would otherwise leave the result silent.
+#[derive(Clone, Debug)]
+struct Notice {
+    lines: Vec<String>,
+}
+
+fn notice_lines(msg: &str) -> Vec<String> {
+    const MAX_CHARS: usize = 38;
+    let mut out = Vec::new();
+    for seg in msg.split('；') {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = seg.chars().collect();
+        for chunk in chars.chunks(MAX_CHARS) {
+            out.push(chunk.iter().collect());
+        }
+    }
+    out
+}
+
 fn format_rescan_report(total: usize, added: usize, removed: usize, note: &SnippetReloadNote) -> String {
     match note {
         SnippetReloadNote::Disabled => {
@@ -298,6 +323,8 @@ struct App {
     index_targets: HashSet<String>,
     /// Snippet half of an in-flight manual rescan; consumed by `apply_index_snapshot`.
     pending_rescan: Option<SnippetReloadNote>,
+    /// In-window notice rows shown until the next query edit or hide.
+    notice: Option<Notice>,
     theme_module: xon_core::theme::ThemeModule,
     commands: Vec<xon_core::slash::CommandDef>,
     applied_autostart: bool,
@@ -386,6 +413,7 @@ impl App {
             known_paths: HashSet::new(),
             index_targets: HashSet::new(),
             pending_rescan: None,
+            notice: None,
             theme_module,
             commands: xon_core::slash::build_commands(),
             edit: EditBuffer::new(),
@@ -1733,7 +1761,7 @@ impl App {
             root_restore,
             paste_default: self.cfg.snippet_paste_mode(),
         });
-        derive_view(&ViewParams {
+        let mut state = derive_view(&ViewParams {
             query: raw,
             selected: self.selected,
             browsing: self.browsing,
@@ -1746,7 +1774,34 @@ impl App {
             has_icon: &has_icon,
             acrylic_percent: self.acrylic_percent(),
             snippets: snippet_ctx.as_ref(),
-        })
+        });
+        if let Some(notice) = &self.notice {
+            if !notice.lines.is_empty() {
+                let forced_list = !state.show_list;
+                for line in &notice.lines {
+                    state.rows.push(xon_core::view::ViewRow {
+                        idx: 0,
+                        name: line.clone(),
+                        sub: None,
+                        sub_current: false,
+                        selected: false,
+                        hover: false,
+                        avatar: None,
+                        is_note: true,
+                        action: RowAction::None,
+                    });
+                }
+                if forced_list {
+                    state.show_list = true;
+                    state.footer.show_list = true;
+                    if state.row_count == 0 {
+                        state.footer.no_hits = true;
+                    }
+                }
+                state.target_height = logical_height(true, state.rows.len());
+            }
+        }
+        state
     }
 
     fn default_acrylic_opacity(&self) -> f32 {
@@ -2162,6 +2217,14 @@ impl App {
         }
     }
 
+    /// Manual rescan shared by the tray menu and the `WM_TEST_RESCAN` hook.
+    fn begin_manual_rescan(&mut self, hwnd: HWND) {
+        self.icon_tries.clear();
+        let note = self.reload_snippets_manual(hwnd);
+        self.pending_rescan = Some(note);
+        self.request_index_rebuild(hwnd);
+    }
+
     fn request_index_rebuild(&self, _hwnd: HWND) {
         let _ = self.index_req_tx.send(self.applied_sources.clone());
     }
@@ -2185,6 +2248,22 @@ impl App {
                 let msg = format_rescan_report(total, added, removed, &note);
                 self.trace("rescan_report", &msg.replace('"', "'"));
                 self.notify_user("xon", &msg);
+                self.notice = Some(Notice { lines: notice_lines(&msg) });
+                if self.form.is_some() {
+                    // Keep the form view intact; surface the report in its status
+                    // row and in the list notice once the form closes.
+                    self.set_form_status(&msg);
+                    if self.visible {
+                        self.refresh_form_view(hwnd);
+                    } else {
+                        self.show(hwnd);
+                    }
+                } else if self.visible {
+                    self.recompute(hwnd);
+                } else {
+                    self.show(hwnd);
+                }
+                return;
             }
             if self.visible {
                 self.recompute(hwnd);
@@ -2412,6 +2491,7 @@ impl App {
             if !self.query_string().is_empty() {
                 self.snip_restore = None;
             }
+            self.notice = None;
             self.browsing = false;
             self.selected = 0;
             self.recompute(hwnd);
@@ -2467,7 +2547,7 @@ impl App {
                     );
                 }
             }
-            if self.snippet_book.is_some() {
+            if self.snippet_book.is_some() || self.notice.is_some() {
                 // Empty-query recent snippets need a view before the window size is
                 // computed so the window appears at its final height on the first frame.
                 let raw = self.query_string();
@@ -2532,7 +2612,7 @@ impl App {
             self.last_cursor = Some((pt.x, pt.y));
             if form_open {
                 self.refresh_form_view(hwnd);
-            } else if self.snippet_book.is_some() {
+            } else if self.snippet_book.is_some() || self.notice.is_some() {
                 self.recompute(hwnd);
             } else {
                 self.draw(hwnd);
@@ -2581,6 +2661,7 @@ impl App {
             }
             let _ = ShowWindow(hwnd, SW_HIDE);
             self.visible = false;
+            self.notice = None;
             self.trace("hide", "");
             self.reset_view_state(hwnd);
             self.icon_pixels.clear();
@@ -2697,10 +2778,7 @@ impl App {
             }
             Some(tray::TID_OPEN_CONFIG) => self.open_user_folder(),
             Some(tray::TID_RESCAN) => {
-                self.icon_tries.clear();
-                let note = self.reload_snippets_manual(hwnd);
-                self.pending_rescan = Some(note);
-                self.request_index_rebuild(hwnd);
+                self.begin_manual_rescan(hwnd);
             }
             Some(tray::TID_CLEAR_USAGE) => {
                 let _ = xon_core::usage::clear_usage(&self.dir);
@@ -3372,6 +3450,10 @@ unsafe extern "system" fn wnd_proc(
             let mut labels = Vec::new();
             collect_menu_labels(&items, &mut labels);
             state.trace("tray_menu", &format!("items={}", labels.join("|")));
+            LRESULT(0)
+        }
+        m if m == WM_TEST_RESCAN && std::env::var_os("XON_TEST_HOOKS").is_some() => {
+            state.begin_manual_rescan(hwnd);
             LRESULT(0)
         }
         m if m == WM_TEST_RESTORE_SELECTED && std::env::var_os("XON_TEST_HOOKS").is_some() => {
@@ -4212,5 +4294,40 @@ mod tests {
         assert!(reveal_path("").is_none());
         assert!(reveal_path("ms-settings:display").is_none());
         assert!(reveal_path("store:Example.App").is_none());
+    }
+
+    #[test]
+    fn rescan_report_formats_all_outcomes() {
+        let ok = SnippetReloadNote::Reloaded { top_level: 5, total: 56, skipped: 0 };
+        assert_eq!(
+            format_rescan_report(182, 2, 1, &ok),
+            "索引已重建：应用共 182 个（新增 2，移除 1）；片段库已重载：5 个顶层节点 / 56 个节点"
+        );
+        let bad = SnippetReloadNote::Failed { reason: "第 4 行第 0 列".into(), had_old: true };
+        assert_eq!(
+            format_rescan_report(182, 0, 0, &bad),
+            "应用索引已重建（共 182 个，新增 0，移除 0）；片段库加载失败，已保留旧数据：第 4 行第 0 列"
+        );
+        assert_eq!(
+            format_rescan_report(182, 0, 0, &SnippetReloadNote::Disabled),
+            "索引已重建：应用共 182 个（新增 0，移除 0）"
+        );
+        assert_eq!(
+            format_rescan_report(182, 0, 0, &SnippetReloadNote::Editing),
+            "索引已重建：应用共 182 个（新增 0，移除 0）；片段库编辑中，未重载"
+        );
+    }
+
+    #[test]
+    fn notice_lines_split_and_chunk_without_losing_text() {
+        let msg = "索引已重建：应用共 182 个（新增 0，移除 0）；片段库已重载：5 个顶层节点 / 56 个节点";
+        let lines = notice_lines(msg);
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|l| l.chars().count() <= 38));
+        assert_eq!(lines.concat(), msg.replace('；', ""));
+        let long = "a".repeat(80);
+        let chunks = notice_lines(&long);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks.concat(), long);
     }
 }
