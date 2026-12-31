@@ -838,7 +838,9 @@ impl App {
 
     fn form_touches_mode(mode: &FormMode, path: &[String]) -> bool {
         match mode {
-            FormMode::New { parent } | FormMode::Rename { parent, .. } => parent.starts_with(path),
+            FormMode::New { parent } | FormMode::NewBranch { parent } | FormMode::Rename { parent, .. } => {
+                parent.starts_with(path)
+            }
             FormMode::EditLeaf { path: p } => p.starts_with(path),
         }
     }
@@ -919,6 +921,13 @@ impl App {
                     format!("新建键值 · {}", breadcrumb(parent))
                 }
             }
+            FormMode::NewBranch { parent } => {
+                if parent.is_empty() {
+                    "新建分支 · 根层".to_string()
+                } else {
+                    format!("新建分支 · {}", breadcrumb(parent))
+                }
+            }
             FormMode::Rename { parent, old_key } => {
                 let mut full = parent.clone();
                 full.push(old_key.clone());
@@ -927,12 +936,14 @@ impl App {
             FormMode::EditLeaf { path } => format!("编辑 · {}", breadcrumb(path)),
         };
         let mut rows: Vec<xon_core::view::ViewRow> = Vec::with_capacity(display_rows.len() + 1);
+        let editing_field = form0.editing_field;
         for (i, fr) in display_rows.iter().enumerate() {
+            let row_editing = editing && editing_field == Some(fr.field);
             rows.push(xon_core::view::ViewRow {
                 idx: i,
                 name: fr.label.clone(),
                 sub: Some(fr.value.clone()),
-                sub_current: false,
+                sub_current: row_editing,
                 selected: i == active,
                 hover: false,
                 avatar: Some(xon_core::view::AvatarSpec::Emoji(fr.emoji.to_string())),
@@ -941,9 +952,13 @@ impl App {
             });
         }
         let count = display_rows.len();
-        let note = status
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "已提交的更改自动保存".to_string());
+        let editing_label = editing_field.and_then(|f| {
+            display_rows.iter().find(|r| r.field == f).map(|r| r.label.clone())
+        });
+        let note = status.filter(|s| !s.is_empty()).unwrap_or_else(|| match editing_label {
+            Some(label) => format!("正在编辑「{label}」 · 回车提交，Esc 取消"),
+            None => "已提交的更改自动保存".to_string(),
+        });
         rows.push(xon_core::view::ViewRow {
             idx: 0,
             name: note,
@@ -1034,14 +1049,28 @@ impl App {
     /// Persist committed form state at a save point. Field typing stays in the
     /// edit buffer; `hint` carries the field that was just committed so
     /// validation reasons are reported in-form.
-    fn form_autosave(&mut self, _hwnd: HWND, hint: Option<FormField>) -> FormSaveOutcome {
+    fn form_autosave(&mut self, hwnd: HWND, hint: Option<FormField>) -> FormSaveOutcome {
         let Some(mode_name) = self.form.as_ref().map(|f| match &f.mode {
             FormMode::New { .. } => "new",
+            FormMode::NewBranch { .. } => "new_branch",
             FormMode::Rename { .. } => "rename",
             FormMode::EditLeaf { .. } => "edit",
         }) else {
             return FormSaveOutcome::Noop;
         };
+        let created_branch_path = self.form.as_ref().and_then(|f| match &f.mode {
+            FormMode::NewBranch { parent } => {
+                let key = f.key.trim();
+                if key.is_empty() {
+                    None
+                } else {
+                    let mut p = parent.clone();
+                    p.push(key.to_string());
+                    Some(p)
+                }
+            }
+            _ => None,
+        });
         let dir = self.dir.clone();
         let outcome = {
             let Some(form) = self.form.as_ref() else { return FormSaveOutcome::Noop };
@@ -1060,7 +1089,7 @@ impl App {
         };
         match &outcome {
             FormSaveOutcome::Saved { mode_changed, next_mode, clear_secret_input } => {
-                let trace_mode = if *mode_changed { "new" } else { mode_name };
+                let trace_mode = if *mode_changed && mode_name != "new_branch" { "new" } else { mode_name };
                 if let Some(f) = self.form.as_mut() {
                     if let Some(m) = next_mode {
                         f.mode = m.clone();
@@ -1073,6 +1102,19 @@ impl App {
                     f.status = None;
                 }
                 self.trace("snippet_save", &format!("ok=1 auto=1 mode={trace_mode}"));
+                if *mode_changed {
+                    if let Some(path) = created_branch_path {
+                        if self.snippet_book.as_ref().is_some_and(|b| b.branch_at(&path).is_some()) {
+                            // Branch created: close the form and enter it directly so
+                            // the user can keep adding children with Ctrl+N.
+                            self.form = None;
+                            self.edit.reset();
+                            self.form_return_query.clear();
+                            self.trace("snippet_branch_created", &format!("depth={} auto=1", path.len()));
+                            self.enter_snippet_branch(hwnd, path);
+                        }
+                    }
+                }
             }
             FormSaveOutcome::Invalid(msg) => {
                 self.trace("snippet_form_invalid", &format!("mode={mode_name} msg={}", msg.replace('"', "'")));
@@ -1158,6 +1200,29 @@ impl App {
         self.refresh_form_view(hwnd);
     }
 
+    fn open_form_new_branch(&mut self, hwnd: HWND, parent: Vec<String>) {
+        if self.snippet_book.is_none() {
+            self.notify_user("xon", "片段库未启用");
+            return;
+        }
+        if !self.flush_open_form(hwnd) {
+            return;
+        }
+        if self.snippet_book.as_ref().and_then(|b| b.branch_at(&parent)).is_none() {
+            self.notify_user("xon", "当前分支不存在");
+            return;
+        }
+        if parent.len() + 1 > MAX_DEPTH {
+            self.notify_user("xon", &format!("超过最大深度 {MAX_DEPTH} 层"));
+            return;
+        }
+        self.form_return_query = self.query_string();
+        self.form = Some(FormState::new_branch(parent));
+        self.edit.reset();
+        self.trace("snippet_form_open", "mode=new_branch");
+        self.refresh_form_view(hwnd);
+    }
+
     fn open_form_rename(&mut self, hwnd: HWND, parent: Vec<String>, old_key: &str) {
         if self.snippet_book.is_none() {
             self.notify_user("xon", "片段库未启用");
@@ -1194,6 +1259,10 @@ impl App {
             // can be retried; the failure message is already in the status row.
             self.trace("snippet_form_close", "blocked=1");
             self.refresh_form_view(hwnd);
+            return;
+        }
+        if self.form.is_none() {
+            // Branch creation already closed the form and entered the new branch.
             return;
         }
         self.form = None;
@@ -1540,9 +1609,11 @@ impl App {
         }
         if is_branch {
             items.push((tray::CM_SNIP_NEW_CHILD, "在此新建键值".to_string()));
+            items.push((tray::CM_SNIP_NEW_BRANCH_CHILD, "在此新建分支".to_string()));
         } else {
             items.push((tray::CM_SNIP_EDIT, "编辑".to_string()));
         }
+        items.push((tray::CM_SNIP_NEW_BRANCH_SIBLING, "新建同级分支".to_string()));
         items.push((tray::CM_SNIP_RENAME, "重命名".to_string()));
         items.push((tray::CM_SNIP_DELETE, "删除".to_string()));
         let colors = xon_core::theme::resolved_colors(&self.theme_module.appearance());
@@ -1554,6 +1625,11 @@ impl App {
             Some(tray::CM_SNIP_GENERATE) => self.snippet_generate_new_password(hwnd, &path),
             Some(tray::CM_SNIP_OPEN_ADDRESS) => self.snippet_open_address(hwnd, &path),
             Some(tray::CM_SNIP_NEW_CHILD) => self.open_form_new(hwnd, path.clone()),
+            Some(tray::CM_SNIP_NEW_BRANCH_CHILD) => self.open_form_new_branch(hwnd, path.clone()),
+            Some(tray::CM_SNIP_NEW_BRANCH_SIBLING) => {
+                let parent = path[..path.len().saturating_sub(1)].to_vec();
+                self.open_form_new_branch(hwnd, parent);
+            }
             Some(tray::CM_SNIP_EDIT) => self.open_form_edit_leaf(hwnd, &path),
             Some(tray::CM_SNIP_RENAME) => {
                 if let Some(old_key) = path.last().cloned() {
@@ -2451,6 +2527,15 @@ impl App {
                     "输入敏感值（保存时加密）"
                 }
             }
+            Some(f) if f.editing => match (f.editing_field, &f.mode) {
+                (Some(FormField::Key), FormMode::NewBranch { .. }) => "输入分支名（回车提交）",
+                (Some(FormField::Key), FormMode::Rename { .. }) => "输入新键名（回车提交）",
+                (Some(FormField::Key), _) => "输入键名（回车提交）",
+                (Some(FormField::Value), _) => "输入值（回车提交）",
+                (Some(FormField::Length), _) => "密码长度 6–64（回车提交）",
+                (Some(FormField::Classes), _) => "字符集，如 ULDS（回车提交）",
+                _ => "想到什么了？",
+            },
             _ => "想到什么了？",
         };
         if let Some(r) = self.renderer.as_mut() {
@@ -3164,7 +3249,11 @@ unsafe fn handle_key_down(hwnd: HWND, state: &mut App, vk: u32, msg: u32, wparam
                 } else {
                     Vec::new()
                 };
-                state.open_form_new(hwnd, parent);
+                if shift {
+                    state.open_form_new_branch(hwnd, parent);
+                } else {
+                    state.open_form_new(hwnd, parent);
+                }
             }
             return Some(LRESULT(0));
         }

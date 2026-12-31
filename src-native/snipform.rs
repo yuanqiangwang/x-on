@@ -2,12 +2,13 @@
 //!
 //! Modes:
 //! - New: create a key-value pair in the current branch (choose normal/sensitive)
+//! - NewBranch: create an empty branch (folder) under the current branch
 //! - Rename: rename an existing key in a branch
 //! - EditLeaf: edit a leaf value; sensitive leaves never prefill plaintext and
 //!   leave-empty means unchanged; input replaces on save.
 
 use xon_core::snippets::generator::zeroize_string;
-use xon_core::snippets::model::{validate_key, PasswordPolicy, MAX_DEPTH};
+use xon_core::snippets::model::{validate_key, Branch, Node, PasswordPolicy, MAX_DEPTH};
 use xon_core::snippets::storage::{Book, LoadReport, SecretSealer, SnippetStorage};
 use xon_core::snippets::PlainSecret;
 
@@ -30,6 +31,7 @@ pub enum FormSaveOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FormMode {
     New { parent: Vec<String> },
+    NewBranch { parent: Vec<String> },
     Rename { parent: Vec<String>, old_key: String },
     EditLeaf { path: Vec<String> },
 }
@@ -84,6 +86,22 @@ impl FormState {
     pub fn new(parent: Vec<String>) -> Self {
         Self {
             mode: FormMode::New { parent },
+            is_secret: false,
+            key: String::new(),
+            value_input: String::new(),
+            policy: PasswordPolicy::default(),
+            active: 0,
+            editing: false,
+            editing_field: None,
+            edit_draft: None,
+            has_pending: false,
+            status: None,
+        }
+    }
+
+    pub fn new_branch(parent: Vec<String>) -> Self {
+        Self {
+            mode: FormMode::NewBranch { parent },
             is_secret: false,
             key: String::new(),
             value_input: String::new(),
@@ -202,6 +220,30 @@ impl FormState {
                         book.create_normal_leaf(&path, &self.value_input)?;
                     }
                     next_mode = Some(FormMode::EditLeaf { path });
+                    mode_changed = true;
+                    changed = true;
+                    Ok(None)
+                }
+                FormMode::NewBranch { parent } => {
+                    let key = self.key.trim();
+                    if key.is_empty() {
+                        return Ok(if hint == Some(FormField::Key) { Some("键名不能为空".to_string()) } else { None });
+                    }
+                    if let Err(e) = validate_key(key) {
+                        return Ok(if hint == Some(FormField::Key) { Some(format!("键名不合法：{e}")) } else { None });
+                    }
+                    let Some(parent_branch) = book.branch_at(parent) else {
+                        return Ok(if hint == Some(FormField::Key) { Some("父分支不存在".to_string()) } else { None });
+                    };
+                    if parent_branch.children.contains_key(key) {
+                        return Ok(if hint == Some(FormField::Key) { Some("同层已存在同名键".to_string()) } else { None });
+                    }
+                    if parent.len() + 1 > MAX_DEPTH {
+                        return Ok(if hint == Some(FormField::Key) { Some(format!("超过最大深度 {MAX_DEPTH} 层")) } else { None });
+                    }
+                    let mut path = parent.clone();
+                    path.push(key.to_string());
+                    book.insert_node(&path, Node::Branch(Branch::new()))?;
                     mode_changed = true;
                     changed = true;
                     Ok(None)
@@ -368,6 +410,14 @@ impl FormState {
                     emoji: "📝",
                     label: "值".into(),
                     value: val,
+                });
+            }
+            FormMode::NewBranch { .. } => {
+                rows.push(FormRow {
+                    field: FormField::Key,
+                    emoji: "📁",
+                    label: "分支名".into(),
+                    value: if self.key.trim().is_empty() { "（必填，回车编辑）".into() } else { self.key.clone() },
                 });
             }
             FormMode::Rename { .. } => {
@@ -565,6 +615,7 @@ mod tests {
     fn every_form_mode_ends_with_autosave_close_row_without_save_row() {
         let forms = vec![
             FormState::new(vec!["医院".into()]),
+            FormState::new_branch(vec!["医院".into()]),
             FormState::edit_leaf(vec!["公司".into(), "地址".into()], "地址", false, Some("x"), false, PasswordPolicy::default()),
             FormState::edit_leaf(vec!["公司".into(), "密码".into()], "密码", true, None, false, PasswordPolicy::default()),
             FormState::rename(vec![], "旧键"),
@@ -650,6 +701,53 @@ mod tests {
         }
         let (loaded, _) = Book::load(&storage, &sealer);
         assert_eq!(loaded.normal_value(&["站点".into()]), Some("https://example.com"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_branch_form_creates_empty_branch_and_rejects_bad_keys() {
+        let dir = temp_dir("newbranch");
+        let storage = JsonSnippetStorage::new(&dir);
+        let sealer = XorSealer;
+        let mut rng = || [1u8; 32];
+        let mut book = empty_book(&sealer);
+        book.create_normal_leaf(&["账号".into()], "zhangsan").unwrap();
+        book.save(&storage).unwrap();
+        let before = std::fs::read(storage.path()).unwrap();
+
+        // Empty key commit is rejected in-form.
+        let mut f = FormState::new_branch(vec![]);
+        assert_eq!(
+            f.save(&mut book, &sealer, 1, &storage, &mut rng, Some(FormField::Key)),
+            FormSaveOutcome::Invalid("键名不能为空".into())
+        );
+        f.apply_field_text(FormField::Key, "$bad".into());
+        match f.save(&mut book, &sealer, 1, &storage, &mut rng, Some(FormField::Key)) {
+            FormSaveOutcome::Invalid(msg) => assert!(msg.contains("键名不合法"), "{msg}"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        f.apply_field_text(FormField::Key, "账号".into());
+        assert_eq!(
+            f.save(&mut book, &sealer, 1, &storage, &mut rng, Some(FormField::Key)),
+            FormSaveOutcome::Invalid("同层已存在同名键".into())
+        );
+        assert_eq!(std::fs::read(storage.path()).unwrap(), before);
+
+        f.apply_field_text(FormField::Key, "常州二院".into());
+        let out = f.save(&mut book, &sealer, 2, &storage, &mut rng, Some(FormField::Key));
+        assert!(matches!(out, FormSaveOutcome::Saved { mode_changed: true, next_mode: None, .. }));
+        let (loaded, _) = Book::load(&storage, &sealer);
+        assert!(loaded.branch_at(&["常州二院".into()]).is_some_and(|b| b.children.is_empty()));
+
+        // Nested branch under the freshly created (empty) branch.
+        let mut child = FormState::new_branch(vec!["常州二院".into()]);
+        child.apply_field_text(FormField::Key, "堡垒机".into());
+        assert!(matches!(
+            child.save(&mut book, &sealer, 3, &storage, &mut rng, Some(FormField::Key)),
+            FormSaveOutcome::Saved { mode_changed: true, next_mode: None, .. }
+        ));
+        let (loaded, _) = Book::load(&storage, &sealer);
+        assert!(loaded.branch_at(&["常州二院".into(), "堡垒机".into()]).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
